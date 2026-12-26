@@ -1613,6 +1613,37 @@ public class SuppressionScanTests
     }
 
     [Fact]
+    public void FindBaselineProjectGlobalAliases_ReadsRootProjectAliasesFromBaseRevision()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"sharpgate-gate-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            RunGit(root, "init", "--quiet");
+            RunGit(root, "config", "user.email", "gate@example.invalid");
+            RunGit(root, "config", "user.name", "Gate Tests");
+            File.WriteAllText(
+                Path.Combine(root, "Aliases.cs"),
+                "global using Hidden = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;");
+            File.WriteAllText(Path.Combine(root, "App.csproj"), "<Project />");
+            RunGit(root, "add", "--all");
+            RunGit(root, "commit", "--quiet", "--message", "baseline");
+
+            File.WriteAllText(
+                Path.Combine(root, "Aliases.cs"),
+                "global using Hidden = Custom.NoOpAttribute;");
+
+            Program.FindBaselineProjectGlobalAliases(root, "HEAD", "App.csproj")
+                .ShouldContain("Hidden");
+            Program.FindProjectGlobalAliases(root, "App.csproj").ShouldBeEmpty();
+        }
+        finally
+        {
+            DeleteDirectory(root);
+        }
+    }
+
+    [Fact]
     public void FindBaselineProjectGlobalAliases_ReadsAliasSplitAcrossLines()
     {
         var root = Path.Combine(Path.GetTempPath(), $"sharpgate-gate-{Guid.NewGuid():N}");

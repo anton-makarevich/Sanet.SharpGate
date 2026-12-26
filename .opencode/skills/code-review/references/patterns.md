@@ -182,7 +182,7 @@ Use `using` to ensure disposal even when exceptions occur.
 public async Task ProcessFileAsync(string path, CancellationToken cancellationToken = default)
 {
     await using var stream = File.OpenRead(path);
-    await using var reader = new StreamReader(stream);
+    using var reader = new StreamReader(stream);
 
     var content = await reader.ReadToEndAsync(cancellationToken);
     await ProcessContentAsync(content, cancellationToken);
@@ -294,10 +294,15 @@ Prevent memory leaks by unsubscribing from events.
 public class DataMonitor(IEventSource eventSource) : IDisposable
 {
     private bool _disposed;
+    private bool _monitoring;
 
     public void StartMonitoring()
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_monitoring) return;
+
         eventSource.DataReceived += OnDataReceived;
+        _monitoring = true;
     }
 
     private void OnDataReceived(object? sender, DataEventArgs e)
@@ -309,7 +314,11 @@ public class DataMonitor(IEventSource eventSource) : IDisposable
     {
         if (_disposed) return;
 
-        eventSource.DataReceived -= OnDataReceived;
+        if (_monitoring)
+        {
+            eventSource.DataReceived -= OnDataReceived;
+            _monitoring = false;
+        }
         _disposed = true;
     }
 }
@@ -402,13 +411,22 @@ public class FileService(IWebHostEnvironment environment, ILogger<FileService> l
             throw new ArgumentException("Invalid filename", nameof(fileName));
         }
 
-        var uploadsPath = Path.Combine(environment.WebRootPath, "uploads");
+        var uploadsPath = Path.GetFullPath(Path.Combine(environment.WebRootPath, "uploads"));
         var filePath = Path.GetFullPath(Path.Combine(uploadsPath, sanitizedName));
 
         // Ensure resolved path is within uploads directory
-        if (!filePath.StartsWith(uploadsPath + Path.DirectorySeparatorChar))
+        if (!filePath.StartsWith(uploadsPath + Path.DirectorySeparatorChar, StringComparison.Ordinal))
         {
             logger.LogWarning("Path traversal attempt detected: {FileName}", fileName);
+            throw new UnauthorizedAccessException("Access denied");
+        }
+
+        // Lexical path checks do not follow symbolic links. Reject linked files and require the
+        // uploads directory tree itself to contain no symlinked directories (or open files through
+        // a mechanism that confines resolution to uploadsPath).
+        if (new FileInfo(filePath).LinkTarget is not null)
+        {
+            logger.LogWarning("Symbolic link access denied: {FileName}", fileName);
             throw new UnauthorizedAccessException("Access denied");
         }
 

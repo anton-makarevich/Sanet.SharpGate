@@ -140,5 +140,8 @@ maintaining.
 - Do not add `[ExcludeFromCodeCoverage]`, `#pragma warning`, or production-code
   changes to make coverage pass. If a line cannot be meaningfully tested without
   changing production code, skip it and say why.
-- Do not create tests that depend on network, filesystem paths outside the
-  repo, or external tools.
+- Do not create tests that depend on network access, uncontrolled filesystem
+  paths outside the repo, or external tools. The repository's isolated
+  `TempDirectory` and `ProcessRunner` helpers (disposable temporary directories
+  and repository-required Git commands) are allowed; clean them up after each
+  test.

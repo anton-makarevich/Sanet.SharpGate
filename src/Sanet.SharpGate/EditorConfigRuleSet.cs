@@ -13,17 +13,11 @@ internal sealed class EditorConfigRuleSet
 {
     public const string SuspiciousRecordEqualityRule = "AG0001";
 
+    private const int MaxBraceExpansions = 1024;
+
     private static readonly Regex SeverityEntryPattern = new(
         @"^dotnet_diagnostic\.(?<id>[A-Za-z]+\d+)\.severity$",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
-
-    private static readonly string[] CsharpPathSamples =
-    [
-        "File.cs",
-        "src/File.cs",
-        "src/nested/File.cs",
-        "tools/nested/File.cs"
-    ];
 
     private EditorConfigRuleSet(
         IReadOnlyList<string> analyzerRules,
@@ -69,13 +63,34 @@ internal sealed class EditorConfigRuleSet
             return false;
         }
 
-        rules = Parse(content);
+        if (!TryParse(content, out var parsed, out var parseError))
+        {
+            error = $"could not parse '.editorconfig' at '{path}': {parseError}";
+            return false;
+        }
+
+        rules = parsed;
         error = null;
         return true;
     }
 
     public static EditorConfigRuleSet Parse(string content)
     {
+        if (!TryParse(content, out var rules, out var error))
+        {
+            throw new FormatException(error);
+        }
+
+        return rules!;
+    }
+
+    internal static bool TryParse(
+        string content,
+        out EditorConfigRuleSet? rules,
+        out string? error)
+    {
+        rules = null;
+        error = null;
         var analyzer = new SortedSet<string>(StringComparer.Ordinal)
         {
             SuspiciousRecordEqualityRule
@@ -97,7 +112,11 @@ internal sealed class EditorConfigRuleSet
                 var close = trimmed.LastIndexOf(']');
                 if (close > 0)
                 {
-                    inCsharpSection = IsCsharpSection(trimmed[1..close]);
+                    if (!TryIsCsharpSection(trimmed[1..close], out inCsharpSection, out var sectionError))
+                    {
+                        error = $"invalid section '{trimmed}': {sectionError}";
+                        return false;
+                    }
                 }
                 continue;
             }
@@ -144,24 +163,27 @@ internal sealed class EditorConfigRuleSet
         };
         var gated = new SortedSet<string>(analyzer, StringComparer.Ordinal);
         gated.UnionWith(style);
-        return new EditorConfigRuleSet(
+        rules = new EditorConfigRuleSet(
             [.. analyzer],
             [.. style],
             [.. gated],
             [.. styleOnly]);
+        return true;
     }
 
-    private static bool IsCsharpSection(string header)
+    private static bool TryIsCsharpSection(
+        string header,
+        out bool isCsharp,
+        out string? error)
     {
-        foreach (var pattern in ExpandBraces(header.Trim()))
+        isCsharp = false;
+        if (!TryExpandBraces(header.Trim(), out var patterns, out error))
         {
-            if (CanMatchCsharpPath(pattern))
-            {
-                return true;
-            }
+            return false;
         }
 
-        return false;
+        isCsharp = patterns.Any(CanMatchCsharpPath);
+        return true;
     }
 
     private static bool CanMatchCsharpPath(string pattern)
@@ -171,69 +193,162 @@ internal sealed class EditorConfigRuleSet
             return false;
         }
 
-        var wildcardIndex = pattern.IndexOfAny(['*', '?', '[']);
-        if (wildcardIndex < 0)
+        var candidate = new StringBuilder();
+        for (var index = 0; index < pattern.Length; index++)
         {
-            return pattern.EndsWith(".cs", StringComparison.OrdinalIgnoreCase);
+            var character = pattern[index];
+            if (character == '*')
+            {
+                while (index + 1 < pattern.Length && pattern[index + 1] == '*')
+                {
+                    index++;
+                }
+
+                candidate.Append("x.cs");
+            }
+            else if (character == '?')
+            {
+                candidate.Append('s');
+            }
+            else if (character == '[')
+            {
+                var close = pattern.IndexOf(']', index + 1);
+                if (close < 0)
+                {
+                    candidate.Append(character);
+                    continue;
+                }
+
+                candidate.Append(ChooseCharacterInClass(pattern[(index + 1)..close]));
+                index = close;
+            }
+            else
+            {
+                candidate.Append(character);
+            }
         }
 
-        var regex = GlobToRegex(pattern);
-        var literalPrefix = pattern[..wildcardIndex];
-        var candidates = new[]
-        {
-            $"{literalPrefix}File.cs",
-            $"{literalPrefix}a/File.cs",
-            $"{literalPrefix}a/b/File.cs"
-        };
-        return candidates.Any(regex.IsMatch) || CsharpPathSamples.Any(regex.IsMatch);
+        var path = candidate.ToString();
+        return path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
+               && GlobToRegex(pattern).IsMatch(path);
     }
 
-    private static IEnumerable<string> ExpandBraces(string pattern)
+    private static char ChooseCharacterInClass(string content)
     {
-        var open = pattern.IndexOf('{');
-        if (open < 0)
+        var negated = content.StartsWith('!') || content.StartsWith('^');
+        if (negated)
         {
-            yield return pattern;
-            yield break;
+            content = content[1..];
         }
 
-        var depth = 0;
-        var close = -1;
-        for (var index = open; index < pattern.Length; index++)
+        foreach (var candidate in "abcdefghijklmnopqrstuvwxyz0123456789_.-")
         {
-            if (pattern[index] == '{')
+            if (MatchesClass(content, candidate) != negated)
             {
-                depth++;
-            }
-            else if (pattern[index] == '}' && --depth == 0)
-            {
-                close = index;
-                break;
+                return candidate;
             }
         }
 
-        if (close < 0)
-        {
-            yield return pattern;
-            yield break;
-        }
+        return 's';
+    }
 
-        var prefix = pattern[..open];
-        var suffix = pattern[(close + 1)..];
-        var alternatives = SplitBraceAlternatives(pattern[(open + 1)..close]);
-        if (alternatives.Count == 0)
+    private static bool MatchesClass(string content, char candidate)
+    {
+        for (var index = 0; index < content.Length; index++)
         {
-            yield return pattern;
-            yield break;
-        }
-
-        foreach (var alternative in alternatives)
-        {
-            foreach (var expanded in ExpandBraces(prefix + alternative + suffix))
+            var start = content[index];
+            if (start == '\\' && index + 1 < content.Length)
             {
-                yield return expanded;
+                start = content[++index];
+            }
+
+            if (index + 2 < content.Length && content[index + 1] == '-')
+            {
+                var end = content[index + 2];
+                if (candidate >= start && candidate <= end)
+                {
+                    return true;
+                }
+                index += 2;
+                continue;
+            }
+
+            if (candidate == start)
+            {
+                return true;
             }
         }
+
+        return false;
+    }
+
+    private static bool TryExpandBraces(
+        string pattern,
+        out List<string> expanded,
+        out string? error)
+    {
+        expanded = [];
+        error = null;
+        var pending = new Stack<string>();
+        pending.Push(pattern);
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            var open = current.IndexOf('{');
+            if (open < 0)
+            {
+                expanded.Add(current);
+                if (expanded.Count > MaxBraceExpansions)
+                {
+                    error = $"brace expansion exceeds the limit of {MaxBraceExpansions} patterns";
+                    return false;
+                }
+                continue;
+            }
+
+            var depth = 0;
+            var close = -1;
+            for (var index = open; index < current.Length; index++)
+            {
+                if (current[index] == '{')
+                {
+                    depth++;
+                }
+                else if (current[index] == '}' && --depth == 0)
+                {
+                    close = index;
+                    break;
+                }
+            }
+
+            if (close < 0)
+            {
+                expanded.Add(current);
+                continue;
+            }
+
+            var alternatives = SplitBraceAlternatives(current[(open + 1)..close]);
+            if (alternatives.Count == 0)
+            {
+                expanded.Add(current);
+                continue;
+            }
+
+            if (expanded.Count + pending.Count + alternatives.Count > MaxBraceExpansions)
+            {
+                error = $"brace expansion exceeds the limit of {MaxBraceExpansions} patterns";
+                return false;
+            }
+
+            var prefix = current[..open];
+            var suffix = current[(close + 1)..];
+            for (var index = alternatives.Count - 1; index >= 0; index--)
+            {
+                pending.Push(prefix + alternatives[index] + suffix);
+            }
+        }
+
+        return true;
     }
 
     private static List<string> SplitBraceAlternatives(string content)

@@ -684,10 +684,6 @@ internal static class Program
     {
         var projectDirectory = NormalizePath(
             Path.GetDirectoryName(NormalizePath(projectFile)) ?? string.Empty);
-        if (projectDirectory.Length == 0)
-        {
-            return [];
-        }
 
         // git grep is line-oriented, so it must not be asked to match `global using`: C# allows the
         // two tokens on separate lines. The type name is a single token, so it finds every file that
@@ -701,7 +697,7 @@ internal static class Program
             return [];
         }
 
-        var prefix = projectDirectory + "/";
+        var prefix = projectDirectory.Length == 0 ? string.Empty : projectDirectory + "/";
         var pathPrefix = baseRef + ":";
         var aliases = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var line in result.StandardOutput.Split(
@@ -711,7 +707,7 @@ internal static class Program
             if (!line.StartsWith(pathPrefix, StringComparison.Ordinal)) continue;
 
             var file = NormalizePath(line[pathPrefix.Length..]);
-            if (!file.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            if (prefix.Length > 0 && !file.StartsWith(prefix, StringComparison.Ordinal)) continue;
 
             var source = ReadAtBase(repoRoot, baseRef, file);
             if (source is null) continue;

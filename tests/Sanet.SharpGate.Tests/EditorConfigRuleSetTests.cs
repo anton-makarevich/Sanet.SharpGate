@@ -116,6 +116,40 @@ public class EditorConfigRuleSetTests
     }
 
     [Fact]
+    public void Parse_RecognizesFilenameSpecificCsharpSections()
+    {
+        const string editorConfig = """
+            root = true
+
+            [*.Tests.cs]
+            dotnet_diagnostic.IDE0005.severity = warning
+
+            [*.generated.cs]
+            dotnet_diagnostic.CA1506.severity = warning
+            """;
+
+        var rules = EditorConfigRuleSet.Parse(editorConfig);
+
+        rules.StyleRules.ShouldBe(["IDE0005"]);
+        rules.AnalyzerRules.ShouldBe(["AG0001", "CA1506"]);
+    }
+
+    [Fact]
+    public void TryLoad_ExcessiveBraceExpansion_FailsClearly()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            ".editorconfig",
+            $"root = true\n\n[{string.Concat(Enumerable.Repeat("{a,b}", 12))}.txt]\n");
+
+        var loaded = EditorConfigRuleSet.TryLoad(workspace.Root, out var rules, out var error);
+
+        loaded.ShouldBeFalse();
+        rules.ShouldBeNull();
+        error.ShouldNotBeNull().ShouldContain("brace expansion exceeds the limit");
+    }
+
+    [Fact]
     public void Parse_AlwaysIncludesCustomRecordEqualityRule()
     {
         var rules = EditorConfigRuleSet.Parse("root = true\n");
