@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Sanet.SharpGate</RootNamespace>
+    <AssemblyName>Sanet.SharpGate</AssemblyName>
+
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>sharpgate</ToolCommandName>
+    <PackageId>Sanet.SharpGate</PackageId>
+    <Description>Diff-scoped .NET analyzer and style gate. Runs dotnet format analyzers/style and the AG0001 record-equality rule on changed C# files using rules derived from .editorconfig, and rejects newly introduced suppressions.</Description>
+    <PackageTags>dotnet;analyzers;code-style;lint;gate;diff;tool</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryType>git</RepositoryType>
+    <RepositoryUrl>https://github.com/anton-makarevich/Sanet.SharpGate</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/anton-makarevich/Sanet.SharpGate</PackageProjectUrl>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Sanet.SharpGate.Tests" />
+  </ItemGroup>
+
+</Project>

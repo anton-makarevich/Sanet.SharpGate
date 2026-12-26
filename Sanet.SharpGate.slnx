@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/Sanet.SharpGate/Sanet.SharpGate.csproj" />
+  <Project Path="tests/Sanet.SharpGate.Tests/Sanet.SharpGate.Tests.csproj" />
+</Solution>

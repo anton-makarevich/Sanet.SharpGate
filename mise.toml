@@ -1,0 +1,11 @@
+[tasks.test]
+description = "Build and run the SharpGate test suite"
+run = "dotnet test Sanet.SharpGate.slnx"
+
+[tasks.pack]
+description = "Pack Sanet.SharpGate as a .NET tool package"
+run = "dotnet pack src/Sanet.SharpGate/Sanet.SharpGate.csproj --configuration Release --output artifacts"
+
+[tasks.install-local]
+description = "Install the freshly packed tool into ./.tools for local verification"
+run = "dotnet tool install --tool-path ./.tools Sanet.SharpGate --add-source ./artifacts --version $env:SHARPGATE_VERSION"
