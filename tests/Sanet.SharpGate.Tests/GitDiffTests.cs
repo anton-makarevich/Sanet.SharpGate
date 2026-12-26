@@ -23,9 +23,75 @@ public class GitDiffTests
 
         var changed = Program.ChangedFiles(workspace.Root, "main", "*.cs");
         var deleted = Program.DeletedFiles(workspace.Root, "main", "*.cs");
+        var renamed = Program.RenamedFileSources(workspace.Root, "main", "*.cs");
 
         changed.ShouldNotBeNull().ShouldBe(["src/App/Added.cs", "src/App/New.cs"]);
         deleted.ShouldNotBeNull().ShouldBe(["src/App/Old.cs", "src/App/Removed.cs"]);
+        renamed.ShouldNotBeNull()["src/App/New.cs"].ShouldBe("src/App/Old.cs");
+    }
+
+    [Fact]
+    public void FindNewSuppressions_UsesOriginalPathForRenamedFileBaseline()
+    {
+        using var workspace = new TempDirectory();
+        ProcessRunner.InitializeRepository(workspace.Root);
+        workspace.WriteFile("src/App/App.csproj", "<Project />");
+        workspace.WriteFile(
+            "src/App/Old.cs",
+            """
+            public class Example
+            {
+            #pragma warning disable CA1506
+                public void Run() { }
+            #pragma warning restore CA1506
+            }
+            """);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        ProcessRunner.RunGit(workspace.Root, "checkout", "--quiet", "-b", "feature");
+        ProcessRunner.RunGit(workspace.Root, "mv", "src/App/Old.cs", "src/App/New.cs");
+        workspace.WriteFile(
+            "src/App/New.cs",
+            """
+            // comment edit only
+            public class Example
+            {
+            #pragma warning disable CA1506
+                public void Run() { }
+            #pragma warning restore CA1506
+            }
+            """);
+        ProcessRunner.CommitAll(workspace.Root, "rename");
+
+        var renamed = Program.RenamedFileSources(workspace.Root, "main", "*.cs");
+        var projects = new SortedDictionary<string, List<string>>(StringComparer.Ordinal)
+        {
+            ["src/App/App.csproj"] = ["src/App/New.cs"]
+        };
+        var configuration = new AnalyzerGateConfiguration(
+            ["src/App/"],
+            [],
+            [],
+            "CodeMetricsConfig.txt",
+            "src/App/App.csproj",
+            "tools/analyzer-gate/exclusions.txt");
+        var rules = EditorConfigRuleSet.Parse(
+            """
+            root = true
+
+            [*.cs]
+            dotnet_diagnostic.CA1506.severity = warning
+            """);
+
+        var failures = Program.FindNewSuppressions(
+            workspace.Root,
+            "main",
+            projects,
+            configuration,
+            rules,
+            renamed!);
+
+        failures.ShouldBeEmpty();
     }
 
     [Fact]

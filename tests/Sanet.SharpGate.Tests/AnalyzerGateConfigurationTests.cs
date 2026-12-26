@@ -185,6 +185,45 @@ public class AnalyzerGateConfigurationTests
         error.ShouldNotBeNull().ShouldContain("src/App/App.csproj");
     }
 
+    [Theory]
+    [InlineData(".")]
+    [InlineData("./")]
+    public void TryLoad_RepositoryRootPrefix_MatchesAllRepositoryRelativeFiles(string rootPrefix)
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "tools/analyzer-gate/config.json",
+            ValidConfig.Replace("\"src/App/\"", $"\"{rootPrefix}\"", StringComparison.Ordinal));
+        AnalyzerGateConfiguration.TryLoad(workspace.Root, null, out var config, out var error).ShouldBeTrue(error);
+
+        config!.IsGatedFile("src/App/Feature.cs").ShouldBeTrue();
+        config.IsGatedFile("tests/App.Test/FeatureTests.cs").ShouldBeTrue();
+        config.IsGatedFile("tools/analyzer-gate/config.json").ShouldBeTrue();
+    }
+
+    [Fact]
+    public void IsGatedFile_ExcludesPlatformHeadsEvenWhenIncludedByABroaderPrefix()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "tools/analyzer-gate/config.json",
+            ValidConfig
+                .Replace("\"src/App/\"", "\"src/\"", StringComparison.Ordinal)
+                .Replace(
+                    """
+                    "src/App.Android/",
+                            "src/App.Browser/",
+                            "src/App.iOS/"
+                    """,
+                    "\"src/App.Android/\"",
+                    StringComparison.Ordinal));
+        AnalyzerGateConfiguration.TryLoad(workspace.Root, null, out var config, out var error).ShouldBeTrue(error);
+
+        config!.IsGatedFile("src/App/Feature.cs").ShouldBeTrue();
+        config.IsPlatformHeadFile("src/App.Android/MainActivity.cs").ShouldBeTrue();
+        config.IsGatedFile("src/App.Android/MainActivity.cs").ShouldBeFalse();
+    }
+
     [Fact]
     public void TryValidateCodeMetricsProject_SucceedsWhenProjectExists()
     {

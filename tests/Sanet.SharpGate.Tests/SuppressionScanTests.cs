@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using Sanet.SharpGate;
 using Shouldly;
 
 namespace Sanet.SharpGate.Tests;
@@ -1945,6 +1944,72 @@ public class SuppressionScanTests
         var scopes = Suppressions(source);
 
         scopes.ShouldContainKey(("S3776", "member:Example.Run()"));
+    }
+
+    [Fact]
+    public void FindNewSuppressionsIn_MovedSuppressionBetweenNamespaces_Fails()
+    {
+        const string baseline = """
+            namespace A
+            {
+                public class Example
+                {
+            #pragma warning disable S3776
+                    public void Run() { }
+            #pragma warning restore S3776
+                }
+            }
+
+            namespace B
+            {
+                public class Example
+                {
+                    public void Run() { }
+                }
+            }
+            """;
+        const string current = """
+            namespace A
+            {
+                public class Example
+                {
+                    public void Run() { }
+                }
+            }
+
+            namespace B
+            {
+                public class Example
+                {
+            #pragma warning disable S3776
+                    public void Run() { }
+            #pragma warning restore S3776
+                }
+            }
+            """;
+
+        var failures = FindSuppressionsIn("Example.cs", baseline, current);
+
+        failures.ShouldHaveSingleItem().ShouldContain("member:B.Example.Run()");
+    }
+
+    [Fact]
+    public void FindNewSuppressionsIn_ConfiguredCustomRuleAttribute_Fails()
+    {
+        const string current = """
+            [System.Diagnostics.CodeAnalysis.SuppressMessage("Style", "SA1600:Elements should be documented")]
+            public class Example
+            {
+            }
+            """;
+
+        var failures = FindSuppressionsIn(
+            "Example.cs",
+            null,
+            current,
+            gatedRules: ["SA1600"]);
+
+        failures.ShouldHaveSingleItem().ShouldContain("SA1600");
     }
 
     [Fact]

@@ -7,6 +7,9 @@
 ##
 ## Get latest from https://github.com/github/gitignore/blob/main/Dotnet.gitignore
 
+# Coverage reports
+coverage.opencover.xml
+
 # Build results
 [Dd]ebug/
 [Dd]ebugPublic/
@@ -29,6 +32,20 @@ project.fragment.lock.json
 artifacts/
 .tools/
 nuget/
+
+# Agent/review/coverage working directories and generated skill installs
+opencode.json
+opencode.jsonc
+.agents/skills/
+.claude/skills/
+skills-lock.json
+.pr-review/
+.pr-review-remediation/
+.coverage-agent/
+.opencode/node_modules/
+.opencode/package.json
+.opencode/package-lock.json
+.opencode/bun.lock
 
 # ASP.NET Scaffolding
 ScaffoldingReadMe.txt

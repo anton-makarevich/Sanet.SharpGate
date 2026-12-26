@@ -1,4 +1,3 @@
-using Sanet.SharpGate;
 using Shouldly;
 
 namespace Sanet.SharpGate.Tests;

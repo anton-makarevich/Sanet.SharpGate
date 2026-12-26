@@ -160,14 +160,41 @@ explicit custom equality are skipped.
 6. Verify the gate reproduces the existing results on a representative diff, including explicit
    file mode (`sharpgate -- src/path/File.cs`) and `ANALYZER_BASE=origin/develop sharpgate`.
 
+## Target architecture
+
+Sanet.SharpGate is a small .NET tool split into focused pieces:
+
+- `src/Sanet.SharpGate/AnalyzerGateConfiguration.cs` loads and validates the
+  per-repository `config.json` (prefixes, code-metrics paths, exclusions file).
+- `src/Sanet.SharpGate/EditorConfigRuleSet.cs` derives analyzer and style rule
+  IDs from every C#-applicable `.editorconfig` section and always adds `AG0001`.
+- `src/Sanet.SharpGate/AnalyzerGate.cs` contains the CLI entry point,
+  diff/rename/path handling, `dotnet format` orchestration, suppression and
+  exclusion checks, masking, conditional-compilation parsing, and the custom
+  `AG0001` record-equality scan.
+- `tests/Sanet.SharpGate.Tests/` covers parsing, configuration validation,
+  suppression scanning, record equality, git diff/rename behavior, and CLI
+  smoke flows.
+- `.opencode/agents/` and `.opencode/skills/code-review/` hold the trusted
+  reviewer/remediation/test-coverage definitions used by the Sanet.Forge
+  reusable workflows.
+
 ## Development
 
 - `dotnet test Sanet.SharpGate.slnx` — run the test suite.
 - `dotnet pack src/Sanet.SharpGate/Sanet.SharpGate.csproj -c Release -o artifacts` — build the
   `.NET tool` package.
-- `mise run test`, `mise run pack` — equivalent tasks.
+- `mise run test`, `mise run pack`, `mise run analyzer-gate` — equivalent tasks.
+- Bump `<Version>` in `Directory.Build.props` for every package release; `dotnet nuget push`
+  intentionally fails when that version already exists instead of silently skipping a changed
+  artifact.
 
 CI builds and tests on Linux and Windows. The `Publish NuGet` workflow packs and pushes
-`Sanet.SharpGate` to nuget.org on `main` using NuGet Trusted Publishing (OIDC) via `NuGet/login`.
-Configure the `NUGET_USER` repository variable and the trusted publishing policy on nuget.org for
-this repository and workflow before triggering a publish.
+`Sanet.SharpGate` to nuget.org from `main` using NuGet Trusted Publishing (OIDC) via `NuGet/login`;
+manual runs on other refs skip publishing. Configure the `NUGET_USER` repository variable and the
+trusted publishing policy on nuget.org for this repository and workflow before triggering a
+publish.
+
+Reusable repository automation (opencode `/oc`, PR review, fork notice, remediation, and coverage
+comments) is invoked as thin wrappers around pinned `anton-makarevich/Sanet.Forge` workflows in
+`.github/workflows/`. Repository conventions live in `AGENTS.md` and `tests/AGENTS.md`.

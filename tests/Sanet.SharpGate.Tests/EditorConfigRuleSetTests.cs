@@ -94,6 +94,28 @@ public class EditorConfigRuleSetTests
     }
 
     [Fact]
+    public void Parse_RecognizesGeneralSectionsThatApplyToCsharpFiles()
+    {
+        const string editorConfig = """
+            root = true
+
+            [*]
+            dotnet_diagnostic.IDE0005.severity = warning
+
+            [src/**]
+            dotnet_diagnostic.CA1506.severity = warning
+
+            [*.json]
+            dotnet_diagnostic.CA1001.severity = warning
+            """;
+
+        var rules = EditorConfigRuleSet.Parse(editorConfig);
+
+        rules.StyleRules.ShouldBe(["IDE0005"]);
+        rules.AnalyzerRules.ShouldBe(["AG0001", "CA1506"]);
+    }
+
+    [Fact]
     public void Parse_AlwaysIncludesCustomRecordEqualityRule()
     {
         var rules = EditorConfigRuleSet.Parse("root = true\n");

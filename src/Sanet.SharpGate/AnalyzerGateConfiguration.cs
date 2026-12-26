@@ -21,7 +21,8 @@ internal sealed record AnalyzerGateConfiguration(
 
     public bool IsStyleOnlyFile(string file) => Matches(StyleOnlyProjectPrefixes, file);
 
-    public bool IsGatedFile(string file) => IsAnalyzedFile(file) || IsStyleOnlyFile(file);
+    public bool IsGatedFile(string file) =>
+        !IsPlatformHeadFile(file) && (IsAnalyzedFile(file) || IsStyleOnlyFile(file));
 
     public bool IsPlatformHeadFile(string file) => Matches(PlatformHeadPrefixes, file);
 
@@ -151,7 +152,7 @@ internal sealed record AnalyzerGateConfiguration(
         var normalized = path.Replace('\\', '/');
         foreach (var prefix in prefixes)
         {
-            if (normalized.StartsWith(prefix, StringComparison.Ordinal))
+            if (prefix.Length == 0 || normalized.StartsWith(prefix, StringComparison.Ordinal))
             {
                 return true;
             }
@@ -166,6 +167,11 @@ internal sealed record AnalyzerGateConfiguration(
         while (normalized.StartsWith("./", StringComparison.Ordinal))
         {
             normalized = normalized[2..];
+        }
+
+        if (normalized is "" or "." or "/")
+        {
+            return string.Empty;
         }
 
         return normalized.TrimEnd('/') + "/";

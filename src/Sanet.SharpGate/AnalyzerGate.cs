@@ -120,7 +120,7 @@ internal static class Program
         RegexOptions.CultureInvariant);
 
     private static readonly Regex RuleIdInAttributePattern =
-        new(@"^(?<id>(?:CA|S|IDE|AG)\d{4})(?::|$)", RegexOptions.CultureInvariant);
+        new(@"^(?<id>[A-Za-z]+\d+)(?::|$)", RegexOptions.CultureInvariant);
 
     private static readonly Regex ConstantDeclarationPattern =
         new(@"(?<![\w.])const\s+string\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*=", RegexOptions.CultureInvariant);
@@ -292,6 +292,12 @@ internal static class Program
             return status;
         }
 
+        var renamedSources = RenamedFileSources(repoRoot, baseRef, "*.cs");
+        if (renamedSources is null)
+        {
+            return 1;
+        }
+
         var exclusions = ReadExclusions(repoRoot, configuration);
         var excluded = new List<Finding>();
         var failures = new List<Finding>();
@@ -299,7 +305,8 @@ internal static class Program
         // A diff must not hide new debt behind a suppression the base ref did not have. A global
         // alias lives in another file of the same project, so the suppression scan needs the files
         // grouped by project rather than as one flat list.
-        var suppressionFailures = FindNewSuppressions(repoRoot, baseRef, projects, configuration, rules!);
+        var suppressionFailures = FindNewSuppressions(
+            repoRoot, baseRef, projects, configuration, rules!, renamedSources);
         foreach (var failure in suppressionFailures)
         {
             Console.Error.WriteLine($"ERROR: {failure}");
@@ -408,7 +415,7 @@ internal static class Program
         return 1;
     }
 
-    private static bool TryParseArguments(
+    internal static bool TryParseArguments(
         string[] args,
         out string? configPath,
         out List<string> files,
@@ -420,6 +427,16 @@ internal static class Program
         for (var index = 0; index < args.Length; index++)
         {
             var argument = args[index];
+            if (argument == "--")
+            {
+                for (var fileIndex = index + 1; fileIndex < args.Length; fileIndex++)
+                {
+                    files.Add(args[fileIndex]);
+                }
+
+                break;
+            }
+
             if (argument == "--config")
             {
                 if (configPath is not null)
@@ -543,16 +560,58 @@ internal static class Program
     }
 
     /// <summary>
+    /// Maps each changed file path to the path it had at the base ref when git records a rename.
+    /// Both committed and uncommitted renames are included so baseline suppression comparison reads
+    /// the original file instead of treating every existing suppression as newly added.
+    /// </summary>
+    internal static Dictionary<string, string>? RenamedFileSources(
+        string repoRoot,
+        string baseRef,
+        string pathSpec)
+    {
+        if (!TryCaptureGit(
+                repoRoot,
+                ["diff", "--name-status", "-z", "--diff-filter=R", $"{baseRef}...HEAD", "--", pathSpec],
+                out var committed)
+            || !TryCaptureGit(
+                repoRoot,
+                ["diff", "--name-status", "-z", "--diff-filter=R", "HEAD", "--", pathSpec],
+                out var uncommitted))
+        {
+            return null;
+        }
+
+        var mapping = new Dictionary<string, string>(StringComparer.Ordinal);
+        AddRenames(committed, mapping);
+        AddRenames(uncommitted, mapping);
+        return mapping;
+    }
+
+    private static void AddRenames(string text, Dictionary<string, string> mapping)
+    {
+        var tokens = NullSeparated(text).ToList();
+        for (var index = 0; index + 2 < tokens.Count; index += 3)
+        {
+            if (!tokens[index].StartsWith('R')) continue;
+
+            var oldPath = NormalizePath(tokens[index + 1]);
+            var newPath = NormalizePath(tokens[index + 2]);
+            mapping[newPath] = oldPath;
+        }
+    }
+
+    /// <summary>
     /// Suppressions a changed file added relative to the base ref. Project-wide aliases are collected
     /// first, because a <c>global using</c> alias declared in one file applies to every file of the
     /// project that references it.
     /// </summary>
-    private static List<string> FindNewSuppressions(
+    internal static List<string> FindNewSuppressions(
         string repoRoot,
         string baseRef,
         SortedDictionary<string, List<string>> projects,
         AnalyzerGateConfiguration configuration,
-        EditorConfigRuleSet rules)
+        EditorConfigRuleSet rules,
+        IReadOnlyDictionary<string, string> renamedSources)
     {
         var failures = new List<string>();
         foreach (var (project, files) in projects)
@@ -567,9 +626,12 @@ internal static class Program
                 var path = Path.Combine(repoRoot, file);
                 if (!File.Exists(path)) continue;
 
+                var baselinePath = renamedSources.TryGetValue(file, out var originalPath)
+                    ? originalPath
+                    : file;
                 failures.AddRange(FindNewSuppressionsIn(
                     file,
-                    ReadAtBase(repoRoot, baseRef, file),
+                    ReadAtBase(repoRoot, baseRef, baselinePath),
                     File.ReadAllText(path),
                     gatedRules,
                     projectAliases,
@@ -751,9 +813,9 @@ internal static class Program
         var argumentsCode = MaskComments(source);
         var lines = ReadLines(code);
         var types = FindTypeDeclarations(lines);
-        var declarations = FindDeclarations(lines, types, code);
-        var usingDirectives = FindUsingDirectives(lines);
         var (fileNamespace, namespaces) = FindNamespaces(lines);
+        var declarations = FindDeclarations(lines, types, code, fileNamespace, namespaces);
+        var usingDirectives = FindUsingDirectives(lines);
         var constants = FindConstantDeclarations(lines, types, fileNamespace, namespaces);
         var conditionalStates = FindConditionalStates(lines);
 
@@ -1996,9 +2058,15 @@ internal static class Program
         IReadOnlyList<SourceLine> lines,
         string fileNamespace,
         IReadOnlyList<NamespaceDeclaration> namespaces,
-        int offset)
+        int offset) =>
+        NamespaceAt(namespaces, fileNamespace, offset, DepthAt(lines, offset));
+
+    private static string NamespaceAt(
+        IReadOnlyList<NamespaceDeclaration> namespaces,
+        string fileNamespace,
+        int offset,
+        int depth)
     {
-        var depth = DepthAt(lines, offset);
         var active = namespaces
             .Where(declaration => declaration.Offset < offset && offset < declaration.End && declaration.Depth < depth)
             .OrderBy(declaration => declaration.Offset)
@@ -2079,9 +2147,13 @@ internal static class Program
         }
 
         var types = FindTypeDeclarations(lines);
+        var (fileNamespace, namespaces) = FindNamespaces(lines);
         for (var index = 0; index < lines.Count; index++)
         {
-            if (DeclarationKey(lines[index], types, code, out _) == scope) return index + 1;
+            if (DeclarationKey(lines[index], types, code, fileNamespace, namespaces, out _) == scope)
+            {
+                return index + 1;
+            }
         }
 
         return null;
@@ -2850,14 +2922,16 @@ internal static class Program
     private static List<Declaration> FindDeclarations(
         IReadOnlyList<SourceLine> lines,
         IReadOnlyList<TypeDeclaration> types,
-        string code)
+        string code,
+        string fileNamespace,
+        IReadOnlyList<NamespaceDeclaration> namespaces)
     {
         var declarations = new List<Declaration>();
         var index = 0;
         while (index < lines.Count)
         {
             var line = lines[index];
-            var key = DeclarationKey(line, types, code, out var statementEnd);
+            var key = DeclarationKey(line, types, code, fileNamespace, namespaces, out var statementEnd);
             if (key is not null) declarations.Add(new Declaration(line.Offset, line.Depth, key));
 
             // A field that wraps its type or its initializer over several lines is still one
@@ -2906,28 +2980,34 @@ internal static class Program
         SourceLine line,
         IReadOnlyList<TypeDeclaration> types,
         string code,
+        string fileNamespace,
+        IReadOnlyList<NamespaceDeclaration> namespaces,
         out int statementEnd)
     {
         statementEnd = line.Offset;
         var trimmed = line.Text.TrimStart();
         if (trimmed.Length == 0) return null;
 
+        var namespaceName = NamespaceAt(namespaces, fileNamespace, line.Offset, line.Depth);
         var typeMatch = TypeDeclarationPattern.Match(trimmed);
         if (typeMatch.Success)
         {
             var path = JoinPath(TypePathAt(types, line.Offset, line.Depth), typeMatch.Groups["name"].Value);
-            return $"type:{path}";
+            return $"type:{JoinPath(namespaceName, path)}";
         }
 
         var memberMatch = MemberDeclarationPattern.Match(trimmed);
-        if (!memberMatch.Success) return FieldDeclarationKey(code, line, types, out statementEnd);
+        if (!memberMatch.Success)
+        {
+            return FieldDeclarationKey(code, line, types, namespaceName, out statementEnd);
+        }
         if (!IsDirectTypeMember(line, types)) return null;
 
         var typePath = TypePathAt(types, line.Offset, line.Depth);
         if (typePath.Length == 0) return null;
 
         var name = memberMatch.Groups["name"].Value;
-        return $"member:{typePath}.{name}{MemberSignature(code, line, trimmed, memberMatch)}";
+        return $"member:{JoinPath(namespaceName, typePath)}.{name}{MemberSignature(code, line, trimmed, memberMatch)}";
     }
 
     /// <summary>
@@ -2942,6 +3022,7 @@ internal static class Program
         string code,
         SourceLine line,
         IReadOnlyList<TypeDeclaration> types,
+        string namespaceName,
         out int statementEnd)
     {
         statementEnd = line.Offset;
@@ -2962,7 +3043,7 @@ internal static class Program
         if (typePath.Length == 0) return null;
 
         statementEnd = end;
-        return $"field:{typePath}.{name}";
+        return $"field:{JoinPath(namespaceName, typePath)}.{name}";
     }
 
     /// <summary>
@@ -3604,12 +3685,14 @@ internal static class Program
         return projects;
     }
 
-    private static string? FindProject(string repoRoot, string file)
+    internal static string? FindProject(string repoRoot, string file)
     {
         var directory = Path.GetDirectoryName(file);
-        while (!string.IsNullOrEmpty(directory))
+        while (true)
         {
-            var fullDirectory = Path.Combine(repoRoot, directory);
+            var fullDirectory = string.IsNullOrEmpty(directory)
+                ? repoRoot
+                : Path.Combine(repoRoot, directory);
             var candidates = Directory.Exists(fullDirectory)
                 ? Directory.GetFiles(fullDirectory, "*.csproj")
                 : [];
@@ -3621,9 +3704,14 @@ internal static class Program
             {
                 return null;
             }
+
+            if (string.IsNullOrEmpty(directory))
+            {
+                return null;
+            }
+
             directory = Path.GetDirectoryName(directory);
         }
-        return null;
     }
 
     private static string? CreateWorkDirectory()

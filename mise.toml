@@ -1,3 +1,41 @@
+# The .NET SDK is pinned in global.json, not in mise.toml.
+[tools]
+"gh" = "2.108.0"
+"uv" = "0.12.0"
+
+[tasks.install-opencode]
+description = "Install the pinned OpenCode CLI used by the agent workflows"
+run = """
+npm install -g @opencode/cli@2.4.6
+opencode --version
+"""
+
+[tasks.install-skills]
+description = "Install repo-local skills from ./skills to .agents/skills and .claude/skills via the skills.sh CLI"
+run = "npx -y skills@1.11.0 add ./skills --agent claude-code opencode -y"
+
+[tasks.install-serena]
+description = "Install the Serena MCP server via uv tool install"
+run = """
+uv tool install -p 3.13 serena-agent
+serena --version
+"""
+
+[tasks.update-serena]
+description = "Update the Serena MCP server"
+run = "uv tool upgrade -p 3.13 serena-agent"
+
+[tasks.install-cocodif]
+description = "Install or update Cocodif to the pinned version used for local diff coverage"
+env = { COCODIF_VERSION = "0.3.0" }
+run = """
+if dotnet tool list --global | grep -qi '^sanet[.]cocodif[[:space:]]'; then
+  dotnet tool update --global Sanet.Cocodif --version "$COCODIF_VERSION"
+else
+  dotnet tool install --global Sanet.Cocodif --version "$COCODIF_VERSION"
+fi
+"""
+
 [tasks.test]
 description = "Build and run the SharpGate test suite"
 run = "dotnet test Sanet.SharpGate.slnx"
@@ -7,5 +45,9 @@ description = "Pack Sanet.SharpGate as a .NET tool package"
 run = "dotnet pack src/Sanet.SharpGate/Sanet.SharpGate.csproj --configuration Release --output artifacts"
 
 [tasks.install-local]
-description = "Install the freshly packed tool into ./.tools for local verification"
-run = "dotnet tool install --tool-path ./.tools Sanet.SharpGate --add-source ./artifacts --version $env:SHARPGATE_VERSION"
+description = "Install or update the freshly packed tool in ./.tools for local verification"
+run = "dotnet tool update --tool-path ./.tools --source ./artifacts Sanet.SharpGate"
+
+[tasks.analyzer-gate]
+description = "Run the SharpGate analyzer and style gate on changed C# files (vs origin/main, or explicit files after --)"
+run = "dotnet run --project src/Sanet.SharpGate/Sanet.SharpGate.csproj --"
