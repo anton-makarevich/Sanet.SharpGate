@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Sanet.SharpGate;
@@ -96,7 +95,9 @@ internal sealed class EditorConfigRuleSet
             SuspiciousRecordEqualityRule
         };
         var style = new SortedSet<string>(StringComparer.Ordinal);
-        var inCsharpSection = false;
+        bool? inCsharpSection = false;
+        var sectionHeader = string.Empty;
+        var sectionPattern = string.Empty;
 
         using var reader = new StringReader(content);
         while (reader.ReadLine() is { } line)
@@ -112,17 +113,12 @@ internal sealed class EditorConfigRuleSet
                 var close = trimmed.LastIndexOf(']');
                 if (close > 0)
                 {
-                    if (!TryIsCsharpSection(trimmed[1..close], out inCsharpSection, out var sectionError))
-                    {
-                        error = $"invalid section '{trimmed}': {sectionError}";
-                        return false;
-                    }
+                    // Section applicability is evaluated lazily: an unrelated section that declares
+                    // no gated rules must not stop parsing when it has a costly header.
+                    sectionHeader = trimmed;
+                    sectionPattern = trimmed[1..close];
+                    inCsharpSection = null;
                 }
-                continue;
-            }
-
-            if (!inCsharpSection)
-            {
                 continue;
             }
 
@@ -142,6 +138,22 @@ internal sealed class EditorConfigRuleSet
 
             if (!value.Equals("warning", StringComparison.OrdinalIgnoreCase)
                 && !value.Equals("error", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (inCsharpSection is null)
+            {
+                if (!TryIsCsharpSection(sectionPattern, out var isCsharp, out var sectionError))
+                {
+                    error = $"invalid section '{sectionHeader}': {sectionError}";
+                    return false;
+                }
+
+                inCsharpSection = isCsharp;
+            }
+
+            if (!inCsharpSection.Value)
             {
                 continue;
             }
@@ -193,47 +205,129 @@ internal sealed class EditorConfigRuleSet
             return false;
         }
 
-        var candidate = new StringBuilder();
+        var normalized = pattern.Replace('\\', '/');
+        if (normalized.StartsWith("/", StringComparison.Ordinal))
+        {
+            normalized = normalized[1..];
+        }
+
+        var tokens = TokenizeGlob(normalized);
+        // Everything before the final ".cs" can be produced by the preceding tokens, so the suffix
+        // may start at any token boundary.
+        var current = new HashSet<int>(Enumerable.Range(0, tokens.Count + 1));
+        foreach (var character in ".cs")
+        {
+            var next = new HashSet<int>();
+            foreach (var state in current)
+            {
+                if (state < tokens.Count)
+                {
+                    AddTransitions(tokens[state], state, character, next);
+                }
+            }
+
+            AddEpsilonTransitions(next, tokens);
+            current = next;
+        }
+
+        return current.Contains(tokens.Count);
+    }
+
+    private static List<GlobToken> TokenizeGlob(string pattern)
+    {
+        var tokens = new List<GlobToken>();
         for (var index = 0; index < pattern.Length; index++)
         {
             var character = pattern[index];
             if (character == '*')
             {
-                while (index + 1 < pattern.Length && pattern[index + 1] == '*')
+                if (index + 1 < pattern.Length && pattern[index + 1] == '*')
                 {
-                    index++;
-                }
+                    while (index + 1 < pattern.Length && pattern[index + 1] == '*')
+                    {
+                        index++;
+                    }
 
-                candidate.Append("x.cs");
+                    if (index + 1 < pattern.Length && pattern[index + 1] == '/')
+                    {
+                        index++;
+                        tokens.Add(new GlobToken(GlobTokenKind.DoubleStarSlash));
+                    }
+                    else
+                    {
+                        tokens.Add(new GlobToken(GlobTokenKind.DoubleStar));
+                    }
+                }
+                else
+                {
+                    tokens.Add(new GlobToken(GlobTokenKind.Star));
+                }
             }
             else if (character == '?')
             {
-                candidate.Append('s');
+                tokens.Add(new GlobToken(GlobTokenKind.Question));
             }
             else if (character == '[')
             {
                 var close = pattern.IndexOf(']', index + 1);
                 if (close < 0)
                 {
-                    candidate.Append(character);
+                    tokens.Add(GlobToken.ForLiteral(character));
                     continue;
                 }
 
-                candidate.Append(ChooseCharacterInClass(pattern[(index + 1)..close]));
+                tokens.Add(GlobToken.ForCharacterClass(pattern[(index + 1)..close]));
                 index = close;
             }
             else
             {
-                candidate.Append(character);
+                tokens.Add(GlobToken.ForLiteral(character));
             }
         }
 
-        var path = candidate.ToString();
-        return path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
-               && GlobToRegex(pattern).IsMatch(path);
+        return tokens;
     }
 
-    private static char ChooseCharacterInClass(string content)
+    private static void AddTransitions(GlobToken token, int state, char character, HashSet<int> next)
+    {
+        switch (token.Kind)
+        {
+            case GlobTokenKind.Star when character != '/':
+            case GlobTokenKind.DoubleStar:
+                next.Add(state);
+                break;
+            case GlobTokenKind.DoubleStarSlash:
+                next.Add(state);
+                if (character == '/')
+                {
+                    next.Add(state + 1);
+                }
+
+                break;
+            case GlobTokenKind.Question when character != '/':
+            case GlobTokenKind.Literal when token.Literal == character:
+            case GlobTokenKind.CharacterClass when MatchesCharacterClass(token.CharacterClass, character):
+                next.Add(state + 1);
+                break;
+        }
+    }
+
+    private static void AddEpsilonTransitions(HashSet<int> states, List<GlobToken> tokens)
+    {
+        var pending = new Stack<int>(states);
+        while (pending.Count > 0)
+        {
+            var state = pending.Pop();
+            if (state < tokens.Count
+                && tokens[state].Kind is GlobTokenKind.Star or GlobTokenKind.DoubleStar or GlobTokenKind.DoubleStarSlash
+                && states.Add(state + 1))
+            {
+                pending.Push(state + 1);
+            }
+        }
+    }
+
+    private static bool MatchesCharacterClass(string content, char candidate)
     {
         var negated = content.StartsWith('!') || content.StartsWith('^');
         if (negated)
@@ -241,15 +335,7 @@ internal sealed class EditorConfigRuleSet
             content = content[1..];
         }
 
-        foreach (var candidate in "abcdefghijklmnopqrstuvwxyz0123456789_.-")
-        {
-            if (MatchesClass(content, candidate) != negated)
-            {
-                return candidate;
-            }
-        }
-
-        return 's';
+        return MatchesClass(content, candidate) != negated;
     }
 
     private static bool MatchesClass(string content, char candidate)
@@ -377,81 +463,25 @@ internal sealed class EditorConfigRuleSet
         return alternatives;
     }
 
-    private static Regex GlobToRegex(string pattern)
+    private enum GlobTokenKind
     {
-        var normalized = pattern.Replace('\\', '/');
-        var anchored = normalized.StartsWith("/", StringComparison.Ordinal);
-        if (anchored)
-        {
-            normalized = normalized[1..];
-        }
+        Literal,
+        Question,
+        Star,
+        DoubleStar,
+        DoubleStarSlash,
+        CharacterClass
+    }
 
-        var builder = new StringBuilder("^");
-        if (!anchored && !normalized.Contains('/'))
-        {
-            builder.Append("(?:.*/)?");
-        }
+    private readonly record struct GlobToken(
+        GlobTokenKind Kind,
+        char Literal = '\0',
+        string CharacterClass = "")
+    {
+        public static GlobToken ForLiteral(char character) =>
+            new(GlobTokenKind.Literal, character);
 
-        for (var index = 0; index < normalized.Length; index++)
-        {
-            var character = normalized[index];
-            switch (character)
-            {
-                case '*':
-                    if (index + 1 < normalized.Length && normalized[index + 1] == '*')
-                    {
-                        index++;
-                        while (index + 1 < normalized.Length && normalized[index + 1] == '*')
-                        {
-                            index++;
-                        }
-
-                        if (index + 1 < normalized.Length && normalized[index + 1] == '/')
-                        {
-                            index++;
-                            builder.Append("(?:.*/)?");
-                        }
-                        else
-                        {
-                            builder.Append(".*");
-                        }
-                    }
-                    else
-                    {
-                        builder.Append("[^/]*");
-                    }
-
-                    break;
-                case '?':
-                    builder.Append("[^/]");
-                    break;
-                case '[':
-                    var close = normalized.IndexOf(']', index + 1);
-                    if (close < 0)
-                    {
-                        builder.Append(Regex.Escape(character.ToString()));
-                        break;
-                    }
-
-                    var content = normalized[(index + 1)..close];
-                    if (content.StartsWith('!'))
-                    {
-                        content = "^" + content[1..];
-                    }
-
-                    builder.Append('[').Append(content.Replace("\\", "\\\\")).Append(']');
-                    index = close;
-                    break;
-                case '/':
-                    builder.Append('/');
-                    break;
-                default:
-                    builder.Append(Regex.Escape(character.ToString()));
-                    break;
-            }
-        }
-
-        builder.Append('$');
-        return new Regex(builder.ToString(), RegexOptions.CultureInvariant);
+        public static GlobToken ForCharacterClass(string content) =>
+            new(GlobTokenKind.CharacterClass, '\0', content);
     }
 }

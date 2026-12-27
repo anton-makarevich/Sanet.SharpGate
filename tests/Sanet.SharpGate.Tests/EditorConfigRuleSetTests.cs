@@ -135,7 +135,48 @@ public class EditorConfigRuleSetTests
     }
 
     [Fact]
+    public void Parse_RecognizesWildcardAlternativesAndRootAnchoredCsharpSections()
+    {
+        const string editorConfig = """
+            root = true
+
+            [*.?s]
+            dotnet_diagnostic.IDE0005.severity = warning
+
+            [*.[ac]s]
+            dotnet_diagnostic.CA1506.severity = warning
+
+            [/src/App/File.cs]
+            dotnet_diagnostic.CA1001.severity = warning
+
+            [*.css]
+            dotnet_diagnostic.CA2000.severity = warning
+            """;
+
+        var rules = EditorConfigRuleSet.Parse(editorConfig);
+
+        rules.StyleRules.ShouldBe(["IDE0005"]);
+        rules.AnalyzerRules.ShouldBe(["AG0001", "CA1001", "CA1506"]);
+    }
+
+    [Fact]
     public void TryLoad_ExcessiveBraceExpansion_FailsClearly()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            ".editorconfig",
+            $"root = true\n\n[{string.Concat(Enumerable.Repeat("{a,b}", 12))}.cs]\n"
+            + "dotnet_diagnostic.IDE0005.severity = warning\n");
+
+        var loaded = EditorConfigRuleSet.TryLoad(workspace.Root, out var rules, out var error);
+
+        loaded.ShouldBeFalse();
+        rules.ShouldBeNull();
+        error.ShouldNotBeNull().ShouldContain("brace expansion exceeds the limit");
+    }
+
+    [Fact]
+    public void TryLoad_ExcessiveBraceExpansionInUnrelatedSection_IsIgnored()
     {
         using var workspace = new TempDirectory();
         workspace.WriteFile(
@@ -144,9 +185,9 @@ public class EditorConfigRuleSetTests
 
         var loaded = EditorConfigRuleSet.TryLoad(workspace.Root, out var rules, out var error);
 
-        loaded.ShouldBeFalse();
-        rules.ShouldBeNull();
-        error.ShouldNotBeNull().ShouldContain("brace expansion exceeds the limit");
+        loaded.ShouldBeTrue(error);
+        rules.ShouldNotBeNull();
+        rules.GatedRules.ShouldBe(["AG0001"]);
     }
 
     [Fact]

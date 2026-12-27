@@ -658,9 +658,8 @@ internal static class Program
         var aliases = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var path in Directory.EnumerateFiles(projectDirectory, "*.cs", SearchOption.AllDirectories))
         {
-            var segments = Path.GetRelativePath(projectDirectory, path)
-                .Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
-            if (segments.Any(segment => segment is "bin" or "obj"))
+            var relativePath = Path.GetRelativePath(projectDirectory, path);
+            if (IsGeneratedPath(relativePath))
             {
                 continue;
             }
@@ -671,6 +670,13 @@ internal static class Program
 
         return [.. aliases];
     }
+
+    private static bool IsGeneratedPath(string relativePath) =>
+        relativePath
+            .Split(
+                [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, '/'],
+                StringSplitOptions.RemoveEmptyEntries)
+            .Any(segment => segment is "bin" or "obj");
 
     /// <summary>
     /// The project-wide aliases as they were at the base ref. An alias that changes meaning between
@@ -708,6 +714,9 @@ internal static class Program
 
             var file = NormalizePath(line[pathPrefix.Length..]);
             if (prefix.Length > 0 && !file.StartsWith(prefix, StringComparison.Ordinal)) continue;
+
+            var relativePath = file[prefix.Length..];
+            if (IsGeneratedPath(relativePath)) continue;
 
             var source = ReadAtBase(repoRoot, baseRef, file);
             if (source is null) continue;

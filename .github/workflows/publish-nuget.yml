@@ -37,6 +37,13 @@ jobs:
       contents: read
       id-token: write # OIDC token exchange, required by NuGet Trusted Publishing
     steps:
+      - name: Ensure exact main branch ref
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Publish NuGet must run from refs/heads/main (got $GITHUB_REF)"
+            exit 1
+          fi
+
       - name: Checkout code
         uses: actions/checkout@v7
         with:

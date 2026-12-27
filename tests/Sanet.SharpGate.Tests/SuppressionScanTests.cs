@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Shouldly;
 
 namespace Sanet.SharpGate.Tests;
@@ -1425,32 +1424,24 @@ public class SuppressionScanTests
     [Fact]
     public void FindNewSuppressionsIn_GlobalAliasFromAnotherFile_Fails()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"sharpgate-gate-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(root);
-        try
-        {
-            File.WriteAllText(
-                Path.Combine(root, "Aliases.cs"),
-                "global using Hidden = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;");
-            const string source = """
-                public class Example
-                {
-                    [Hidden("Maintainability", "CA1506:Avoid excessive class coupling")]
-                    public void Run() { }
-                }
-                """;
-            File.WriteAllText(Path.Combine(root, "Example.cs"), source);
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "Aliases.cs",
+            "global using Hidden = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;");
+        const string source = """
+            public class Example
+            {
+                [Hidden("Maintainability", "CA1506:Avoid excessive class coupling")]
+                public void Run() { }
+            }
+            """;
+        workspace.WriteFile("Example.cs", source);
 
-            var aliases = Program.FindProjectGlobalAliases(root, "Example.csproj");
+        var aliases = Program.FindProjectGlobalAliases(workspace.Root, "Example.csproj");
 
-            aliases.ShouldContain("Hidden");
-            FindSuppressionsIn("Example.cs", null, source, aliases)
-                .ShouldHaveSingleItem().ShouldContain("CA1506");
-        }
-        finally
-        {
-            Directory.Delete(root, recursive: true);
-        }
+        aliases.ShouldContain("Hidden");
+        FindSuppressionsIn("Example.cs", null, source, aliases)
+            .ShouldHaveSingleItem().ShouldContain("CA1506");
     }
 
     [Fact]
@@ -1584,132 +1575,76 @@ public class SuppressionScanTests
     [Fact]
     public void FindBaselineProjectGlobalAliases_ReadsTheBaseRevision()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"sharpgate-gate-{Guid.NewGuid():N}");
-        var projectDirectory = Path.Combine(root, "src", "Project");
-        Directory.CreateDirectory(projectDirectory);
-        try
-        {
-            RunGit(root, "init", "--quiet");
-            RunGit(root, "config", "user.email", "gate@example.invalid");
-            RunGit(root, "config", "user.name", "Gate Tests");
-            File.WriteAllText(
-                Path.Combine(projectDirectory, "Aliases.cs"),
-                "global using Hidden = Custom.NoOpAttribute;");
-            File.WriteAllText(Path.Combine(projectDirectory, "Project.csproj"), "<Project />");
-            RunGit(root, "add", "--all");
-            RunGit(root, "commit", "--quiet", "--message", "baseline");
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/Project/Aliases.cs",
+            "global using Hidden = Custom.NoOpAttribute;");
+        workspace.WriteFile("src/Project/Project.csproj", "<Project />");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
 
-            File.WriteAllText(
-                Path.Combine(projectDirectory, "Aliases.cs"),
-                "global using Hidden = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;");
+        workspace.WriteFile(
+            "src/Project/Aliases.cs",
+            "global using Hidden = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;");
 
-            Program.FindBaselineProjectGlobalAliases(root, "HEAD", "src/Project/Project.csproj").ShouldBeEmpty();
-            Program.FindProjectGlobalAliases(root, "src/Project/Project.csproj").ShouldContain("Hidden");
-        }
-        finally
-        {
-            DeleteDirectory(root);
-        }
+        Program.FindBaselineProjectGlobalAliases(workspace.Root, "HEAD", "src/Project/Project.csproj")
+            .ShouldBeEmpty();
+        Program.FindProjectGlobalAliases(workspace.Root, "src/Project/Project.csproj")
+            .ShouldContain("Hidden");
     }
 
     [Fact]
     public void FindBaselineProjectGlobalAliases_ReadsRootProjectAliasesFromBaseRevision()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"sharpgate-gate-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(root);
-        try
-        {
-            RunGit(root, "init", "--quiet");
-            RunGit(root, "config", "user.email", "gate@example.invalid");
-            RunGit(root, "config", "user.name", "Gate Tests");
-            File.WriteAllText(
-                Path.Combine(root, "Aliases.cs"),
-                "global using Hidden = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;");
-            File.WriteAllText(Path.Combine(root, "App.csproj"), "<Project />");
-            RunGit(root, "add", "--all");
-            RunGit(root, "commit", "--quiet", "--message", "baseline");
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "Aliases.cs",
+            "global using Hidden = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;");
+        workspace.WriteFile("App.csproj", "<Project />");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
 
-            File.WriteAllText(
-                Path.Combine(root, "Aliases.cs"),
-                "global using Hidden = Custom.NoOpAttribute;");
+        workspace.WriteFile("Aliases.cs", "global using Hidden = Custom.NoOpAttribute;");
 
-            Program.FindBaselineProjectGlobalAliases(root, "HEAD", "App.csproj")
-                .ShouldContain("Hidden");
-            Program.FindProjectGlobalAliases(root, "App.csproj").ShouldBeEmpty();
-        }
-        finally
-        {
-            DeleteDirectory(root);
-        }
+        Program.FindBaselineProjectGlobalAliases(workspace.Root, "HEAD", "App.csproj")
+            .ShouldContain("Hidden");
+        Program.FindProjectGlobalAliases(workspace.Root, "App.csproj").ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void FindBaselineProjectGlobalAliases_IgnoresGeneratedFolders()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "obj/LegacyAliases.cs",
+            "global using Hidden = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;");
+        workspace.WriteFile("Aliases.cs", "global using Hidden = Custom.NoOpAttribute;");
+        workspace.WriteFile("App.csproj", "<Project />");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.RunGit(workspace.Root, "add", "--force", "--all");
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        Program.FindBaselineProjectGlobalAliases(workspace.Root, "HEAD", "App.csproj")
+            .ShouldBeEmpty();
+        Program.FindProjectGlobalAliases(workspace.Root, "App.csproj").ShouldBeEmpty();
     }
 
     [Fact]
     public void FindBaselineProjectGlobalAliases_ReadsAliasSplitAcrossLines()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"sharpgate-gate-{Guid.NewGuid():N}");
-        var projectDirectory = Path.Combine(root, "src", "Project");
-        Directory.CreateDirectory(projectDirectory);
-        try
-        {
-            RunGit(root, "init", "--quiet");
-            RunGit(root, "config", "user.email", "gate@example.invalid");
-            RunGit(root, "config", "user.name", "Gate Tests");
-            File.WriteAllText(
-                Path.Combine(projectDirectory, "Aliases.cs"),
-                """
-                global
-                using Hidden = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;
-                """);
-            File.WriteAllText(Path.Combine(projectDirectory, "Project.csproj"), "<Project />");
-            RunGit(root, "add", "--all");
-            RunGit(root, "commit", "--quiet", "--message", "baseline");
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/Project/Aliases.cs",
+            """
+            global
+            using Hidden = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;
+            """);
+        workspace.WriteFile("src/Project/Project.csproj", "<Project />");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
 
-            Program.FindBaselineProjectGlobalAliases(root, "HEAD", "src/Project/Project.csproj")
-                .ShouldContain("Hidden");
-        }
-        finally
-        {
-            DeleteDirectory(root);
-        }
-    }
-
-    private static void DeleteDirectory(string path)
-    {
-        try
-        {
-            Directory.Delete(path, recursive: true);
-        }
-        catch (IOException)
-        {
-            // A leftover temp directory is harmless.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // A leftover temp directory is harmless.
-        }
-    }
-
-    private static void RunGit(string workingDirectory, params string[] arguments)
-    {
-        var startInfo = new ProcessStartInfo("git")
-        {
-            WorkingDirectory = workingDirectory,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-        foreach (var argument in arguments)
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
-        using var process = Process.Start(startInfo)!;
-        var output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
-        process.WaitForExit();
-        if (process.ExitCode != 0)
-        {
-            throw new InvalidOperationException($"git {string.Join(' ', arguments)} failed: {output}");
-        }
+        Program.FindBaselineProjectGlobalAliases(workspace.Root, "HEAD", "src/Project/Project.csproj")
+            .ShouldContain("Hidden");
     }
 
     [Fact]
