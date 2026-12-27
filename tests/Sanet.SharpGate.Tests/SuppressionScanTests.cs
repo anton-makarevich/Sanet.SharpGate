@@ -1445,6 +1445,59 @@ public class SuppressionScanTests
     }
 
     [Fact]
+    public void FindProjectGlobalAliases_ExcludedCompileItems_AreIgnored()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "Excluded/Aliases.cs",
+            "global using Hidden = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;");
+        workspace.WriteFile(
+            "Included/Aliases.cs",
+            "global using Visible = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;");
+        workspace.WriteFile(
+            "App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <ItemGroup>
+                <Compile Remove="Excluded/Aliases.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+
+        var aliases = Program.FindProjectGlobalAliases(workspace.Root, "App.csproj");
+
+        aliases.ShouldBe(["Visible"]);
+    }
+
+    [Fact]
+    public void FindProjectGlobalAliases_ExplicitCompileItems_AreRespected()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "Excluded/Aliases.cs",
+            "global using Hidden = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;");
+        workspace.WriteFile(
+            "Included/Aliases.cs",
+            "global using Visible = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;");
+        workspace.WriteFile(
+            "App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+              </PropertyGroup>
+              <ItemGroup>
+                <Compile Include="Included/Aliases.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+
+        var aliases = Program.FindProjectGlobalAliases(workspace.Root, "App.csproj");
+
+        aliases.ShouldBe(["Visible"]);
+    }
+
+    [Fact]
     public void FindNewSuppressionsIn_AliasBecomingSuppressMessage_Fails()
     {
         const string baseline = """
@@ -1627,6 +1680,32 @@ public class SuppressionScanTests
         Program.FindBaselineProjectGlobalAliases(workspace.Root, "HEAD", "App.csproj")
             .ShouldBeEmpty();
         Program.FindProjectGlobalAliases(workspace.Root, "App.csproj").ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void FindBaselineProjectGlobalAliases_UsesBaseRevisionCompileItems()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "Excluded/Aliases.cs",
+            "global using Hidden = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;");
+        workspace.WriteFile(
+            "App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <ItemGroup>
+                <Compile Remove="Excluded/Aliases.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        workspace.WriteFile("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+
+        Program.FindBaselineProjectGlobalAliases(workspace.Root, "HEAD", "App.csproj")
+            .ShouldBeEmpty();
+        Program.FindProjectGlobalAliases(workspace.Root, "App.csproj").ShouldContain("Hidden");
     }
 
     [Fact]

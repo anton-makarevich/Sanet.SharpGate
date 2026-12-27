@@ -39,6 +39,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 
 namespace Sanet.SharpGate;
 
@@ -655,11 +656,12 @@ internal static class Program
             return [];
         }
 
+        var compileScope = LoadCompileScope(repoRoot, projectFile);
         var aliases = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var path in Directory.EnumerateFiles(projectDirectory, "*.cs", SearchOption.AllDirectories))
         {
-            var relativePath = Path.GetRelativePath(projectDirectory, path);
-            if (IsGeneratedPath(relativePath))
+            var relativePath = NormalizePath(Path.GetRelativePath(projectDirectory, path));
+            if (IsGeneratedPath(relativePath) || !compileScope.Includes(relativePath))
             {
                 continue;
             }
@@ -669,6 +671,21 @@ internal static class Program
         }
 
         return [.. aliases];
+    }
+
+    private static ProjectCompileScope LoadCompileScope(string repoRoot, string projectFile)
+    {
+        var path = Path.Combine(repoRoot, projectFile);
+        try
+        {
+            return File.Exists(path)
+                ? ProjectCompileScope.Parse(File.ReadAllText(path))
+                : ProjectCompileScope.All;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return ProjectCompileScope.All;
+        }
     }
 
     private static bool IsGeneratedPath(string relativePath) =>
@@ -688,8 +705,11 @@ internal static class Program
         string baseRef,
         string projectFile)
     {
+        var normalizedProjectFile = NormalizePath(projectFile);
         var projectDirectory = NormalizePath(
-            Path.GetDirectoryName(NormalizePath(projectFile)) ?? string.Empty);
+            Path.GetDirectoryName(normalizedProjectFile) ?? string.Empty);
+        var compileScope = ProjectCompileScope.Parse(
+            ReadAtBase(repoRoot, baseRef, normalizedProjectFile));
 
         // git grep is line-oriented, so it must not be asked to match `global using`: C# allows the
         // two tokens on separate lines. The type name is a single token, so it finds every file that
@@ -716,7 +736,7 @@ internal static class Program
             if (prefix.Length > 0 && !file.StartsWith(prefix, StringComparison.Ordinal)) continue;
 
             var relativePath = file[prefix.Length..];
-            if (IsGeneratedPath(relativePath)) continue;
+            if (IsGeneratedPath(relativePath) || !compileScope.Includes(relativePath)) continue;
 
             var source = ReadAtBase(repoRoot, baseRef, file);
             if (source is null) continue;
@@ -725,6 +745,146 @@ internal static class Program
         }
 
         return [.. aliases];
+    }
+
+    private sealed class ProjectCompileScope
+    {
+        public static ProjectCompileScope All { get; } = new(true, [], []);
+
+        private readonly bool _includeByDefault;
+        private readonly IReadOnlyList<Regex> _includes;
+        private readonly IReadOnlyList<Regex> _removes;
+
+        private ProjectCompileScope(
+            bool includeByDefault,
+            IReadOnlyList<Regex> includes,
+            IReadOnlyList<Regex> removes)
+        {
+            _includeByDefault = includeByDefault;
+            _includes = includes;
+            _removes = removes;
+        }
+
+        public static ProjectCompileScope Parse(string? projectXml)
+        {
+            if (string.IsNullOrWhiteSpace(projectXml))
+            {
+                return All;
+            }
+
+            XDocument document;
+            try
+            {
+                document = XDocument.Parse(projectXml);
+            }
+            catch (System.Xml.XmlException)
+            {
+                return All;
+            }
+
+            var includeByDefault = true;
+            var includes = new List<Regex>();
+            var removes = new List<Regex>();
+            foreach (var element in document.Descendants())
+            {
+                var name = element.Name.LocalName;
+                if (name.Equals("EnableDefaultCompileItems", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("EnableDefaultItems", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (bool.TryParse(element.Value.Trim(), out var enabled))
+                    {
+                        includeByDefault = enabled;
+                    }
+                }
+                else if (name.Equals("Compile", StringComparison.OrdinalIgnoreCase))
+                {
+                    AddPatterns(includes, element.Attribute("Include")?.Value);
+                    AddPatterns(removes, element.Attribute("Exclude")?.Value);
+                    AddPatterns(removes, element.Attribute("Remove")?.Value);
+                }
+            }
+
+            return new ProjectCompileScope(includeByDefault, includes, removes);
+        }
+
+        public bool Includes(string relativePath)
+        {
+            var normalized = relativePath.Replace('\\', '/');
+            return (_includeByDefault || _includes.Any(pattern => pattern.IsMatch(normalized)))
+                   && !_removes.Any(pattern => pattern.IsMatch(normalized));
+        }
+
+        private static void AddPatterns(List<Regex> patterns, string? itemSpecs)
+        {
+            if (string.IsNullOrWhiteSpace(itemSpecs))
+            {
+                return;
+            }
+
+            foreach (var spec in itemSpecs.Split(
+                         ';',
+                         StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (spec.Contains("$(", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                patterns.Add(CompileItemPatternToRegex(spec));
+            }
+        }
+
+        private static Regex CompileItemPatternToRegex(string pattern)
+        {
+            var normalized = pattern.Replace('\\', '/').Trim();
+            while (normalized.StartsWith("./", StringComparison.Ordinal))
+            {
+                normalized = normalized[2..];
+            }
+
+            var builder = new StringBuilder("^");
+            for (var index = 0; index < normalized.Length; index++)
+            {
+                var character = normalized[index];
+                if (character == '*')
+                {
+                    if (index + 1 < normalized.Length && normalized[index + 1] == '*')
+                    {
+                        while (index + 1 < normalized.Length && normalized[index + 1] == '*')
+                        {
+                            index++;
+                        }
+
+                        if (index + 1 < normalized.Length && normalized[index + 1] == '/')
+                        {
+                            index++;
+                            builder.Append("(?:.*/)?");
+                        }
+                        else
+                        {
+                            builder.Append(".*");
+                        }
+                    }
+                    else
+                    {
+                        builder.Append("[^/]*");
+                    }
+                }
+                else if (character == '?')
+                {
+                    builder.Append("[^/]");
+                }
+                else
+                {
+                    builder.Append(Regex.Escape(character.ToString()));
+                }
+            }
+
+            builder.Append('$');
+            return new Regex(
+                builder.ToString(),
+                RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+        }
     }
 
     /// <summary>
