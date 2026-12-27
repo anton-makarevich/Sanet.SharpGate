@@ -181,7 +181,8 @@ public class EditorConfigRuleSetTests
         using var workspace = new TempDirectory();
         workspace.WriteFile(
             ".editorconfig",
-            $"root = true\n\n[{string.Concat(Enumerable.Repeat("{a,b}", 12))}.txt]\n");
+            $"root = true\n\n[{string.Concat(Enumerable.Repeat("{a,b}", 12))}.txt]\n"
+            + "dotnet_diagnostic.IDE0005.severity = warning\n");
 
         var loaded = EditorConfigRuleSet.TryLoad(workspace.Root, out var rules, out var error);
 

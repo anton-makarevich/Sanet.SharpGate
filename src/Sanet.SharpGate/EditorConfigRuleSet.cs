@@ -189,13 +189,39 @@ internal sealed class EditorConfigRuleSet
         out string? error)
     {
         isCsharp = false;
-        if (!TryExpandBraces(header.Trim(), out var patterns, out error))
+        error = null;
+        var trimmed = header.Trim();
+        if (HasImpossibleCsharpSuffix(trimmed))
+        {
+            return true;
+        }
+
+        if (!TryExpandBraces(trimmed, out var patterns, out error))
         {
             return false;
         }
 
         isCsharp = patterns.Any(CanMatchCsharpPath);
         return true;
+    }
+
+    private static bool HasImpossibleCsharpSuffix(string pattern)
+    {
+        var literalTailStart = pattern.Length;
+        while (literalTailStart > 0
+               && pattern[literalTailStart - 1] is not ('*' or '?' or '[' or ']' or '{' or '}' or '\\' or '/'))
+        {
+            literalTailStart--;
+        }
+
+        var literalTail = pattern[literalTailStart..];
+        if (literalTail.Length == 0)
+        {
+            return false;
+        }
+
+        var length = Math.Min(literalTail.Length, 3);
+        return !literalTail[^length..].Equals(".cs"[^length..], StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool CanMatchCsharpPath(string pattern)
@@ -305,7 +331,7 @@ internal sealed class EditorConfigRuleSet
 
                 break;
             case GlobTokenKind.Question when character != '/':
-            case GlobTokenKind.Literal when token.Literal == character:
+            case GlobTokenKind.Literal when char.ToUpperInvariant(token.Literal) == char.ToUpperInvariant(character):
             case GlobTokenKind.CharacterClass when MatchesCharacterClass(token.CharacterClass, character):
                 next.Add(state + 1);
                 break;
