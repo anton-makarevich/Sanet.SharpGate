@@ -1,0 +1,12 @@
+{
+  "analyzedProjectPrefixes": [
+    "src/Sanet.SharpGate/"
+  ],
+  "styleOnlyProjectPrefixes": [
+    "tests/Sanet.SharpGate.Tests/"
+  ],
+  "platformHeadPrefixes": [],
+  "codeMetricsConfigPath": "CodeMetricsConfig.txt",
+  "codeMetricsConfigValidationProject": "src/Sanet.SharpGate/Sanet.SharpGate.csproj",
+  "exclusionsFile": "tools/analyzer-gate/exclusions.txt"
+}
