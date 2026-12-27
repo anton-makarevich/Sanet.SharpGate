@@ -533,4 +533,37 @@ public class SuspiciousRecordEqualityTests
 
         findings.Select(finding => finding.Member).ShouldBe(["First", "Second"]);
     }
+
+    [Fact]
+    public void IgnoresCustomTypeNamedLikeACollection()
+    {
+        const string source = """
+            namespace Custom
+            {
+                public sealed class List<T>;
+            }
+
+            public record Example(Custom.List<int> Items);
+            """;
+
+        Program.FindSuspiciousRecordMembers(source).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void UsesProvidedPreprocessorSymbolsForConditionalMembers()
+    {
+        const string source = """
+            public record Example
+            {
+            #if FEATURE
+                public List<int> Items { get; init; } = [];
+            #endif
+            }
+            """;
+
+        Program.FindSuspiciousRecordMembersInSources([source], [0], ["OTHER"]).ShouldBeEmpty();
+        Program.FindSuspiciousRecordMembersInSources([source], [0], ["FEATURE"])
+            .ShouldHaveSingleItem()
+            .Member.ShouldBe("Items");
+    }
 }

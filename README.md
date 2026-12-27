@@ -136,15 +136,26 @@ for gated rules. Suppressions are keyed by rule and declaration identity (not li
 the scan handles aliases, constants, conditional compilation, attribute usage targets, scopes,
 multiline attributes, multiple attributes in one list, and partial records.
 
-Global alias discovery is currently best-effort: it scans non-generated `.cs` files under the
-project directory and does not evaluate MSBuild compile items (conditions, imported props/targets,
-explicit exclusions). Those limitations, along with the custom C# parsing, are tracked for a
-Roslyn/MSBuild-based refactor in
-[issue #2](https://github.com/anton-makarevich/Sanet.SharpGate/issues/2).
+Project compile scope, preprocessor symbols, and global `using` aliases come from real MSBuild
+evaluation (`dotnet msbuild -getProperty/-getItem`), so conditions, property expansion, item
+ordering, `Include`/`Exclude`/`Remove`, and imported props/targets match the compiler. The current
+tree and the resolved baseline commit are both evaluated; the baseline is exported once per run
+with `git archive` into a temporary directory. Suppression detection and argument evaluation use
+Roslyn syntax/semantic analysis (`Microsoft.CodeAnalysis.CSharp`) instead of custom C# parsing,
+and `AG0001` uses the same Roslyn syntax/symbol model. Files excluded from compilation do not
+contribute global aliases in either the current or baseline scan.
+
+Evaluation runs MSBuild without restoring or building, and Roslyn references are taken from the
+host runtime assemblies rather than a full `ResolveReferences` design-time build. This keeps the
+tool package self-contained and avoids source-tree mutation/restore cost, at the cost of spawning
+`dotnet msbuild` once per touched project and baseline snapshot; results are cached for the
+duration of a run. `dotnet` (with the consuming repository's SDK) must be on `PATH`, as it already
+is for `dotnet format`.
 
 `AG0001` reports record members (primary constructor parameters, properties, and fields) whose
 type is an array or a known collection type with reference-based equality. Records that declare
-explicit custom equality are skipped.
+explicit custom equality are skipped; types resolved by Roslyn that merely share a collection name
+are not reported.
 
 ## Migrating from an embedded `AnalyzerGate.cs`
 
@@ -174,13 +185,21 @@ Sanet.SharpGate is a small .NET tool split into focused pieces:
   per-repository `config.json` (prefixes, code-metrics paths, exclusions file).
 - `src/Sanet.SharpGate/EditorConfigRuleSet.cs` derives analyzer and style rule
   IDs from every C#-applicable `.editorconfig` section and always adds `AG0001`.
+- `src/Sanet.SharpGate/ProjectEvaluation.cs` evaluates MSBuild compile items
+  and preprocessor symbols for current and baseline snapshots, with cached
+  analysis context and baseline `git archive` export.
+- `src/Sanet.SharpGate/RoslynProjectCompilation.cs` builds the Roslyn
+  compilation and metadata reference set for evaluated projects.
+- `src/Sanet.SharpGate/SuppressionScanner.cs` and
+  `src/Sanet.SharpGate/RecordEqualityAnalyzer.cs` implement the Roslyn-based
+  suppression and `AG0001` scans; `ConditionalCompilation.cs` tracks
+  conditional contexts and works around unknown standalone symbols.
 - `src/Sanet.SharpGate/AnalyzerGate.cs` contains the CLI entry point,
-  diff/rename/path handling, `dotnet format` orchestration, suppression and
-  exclusion checks, masking, conditional-compilation parsing, and the custom
-  `AG0001` record-equality scan.
-- `tests/Sanet.SharpGate.Tests/` covers parsing, configuration validation,
-  suppression scanning, record equality, git diff/rename behavior, and CLI
-  smoke flows.
+  diff/rename/path handling, `dotnet format` orchestration, masking, and
+  allowlist handling.
+- `tests/Sanet.SharpGate.Tests/` covers MSBuild evaluation, Roslyn parsing,
+  configuration validation, suppression scanning, record equality,
+  git diff/rename behavior, and CLI smoke flows.
 - `.opencode/agents/` and `.opencode/skills/code-review/` hold the trusted
   reviewer/remediation/test-coverage definitions used by the Sanet.Forge
   reusable workflows.
