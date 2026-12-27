@@ -39,7 +39,6 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using System.Xml.Linq;
 
 namespace Sanet.SharpGate;
 
@@ -212,6 +211,12 @@ internal static class Program
             return 1;
         }
 
+        var baseCommit = ResolveBaseCommit(repoRoot, baseRef);
+        if (baseCommit is null)
+        {
+            return 1;
+        }
+
         Console.WriteLine($"Analyzer gate: diff against {baseRef}");
 
         var status = 0;
@@ -241,15 +246,15 @@ internal static class Program
         }
         else
         {
-            var configFiles = ChangedFiles(repoRoot, baseRef, codeMetricsConfigPath);
+            var configFiles = ChangedFiles(repoRoot, baseCommit, codeMetricsConfigPath);
             if (configFiles is null) return 1;
             configChanged |= configFiles.Count > 0;
 
-            var sourceFiles = ChangedFiles(repoRoot, baseRef, "*.cs");
+            var sourceFiles = ChangedFiles(repoRoot, baseCommit, "*.cs");
             if (sourceFiles is null) return 1;
             changedFiles = sourceFiles;
 
-            var deletedFiles = DeletedFiles(repoRoot, baseRef, "*.cs");
+            var deletedFiles = DeletedFiles(repoRoot, baseCommit, "*.cs");
             if (deletedFiles is null) return 1;
             deletedSourceFiles = deletedFiles;
         }
@@ -293,7 +298,7 @@ internal static class Program
             return status;
         }
 
-        var renamedSources = RenamedFileSources(repoRoot, baseRef, "*.cs");
+        var renamedSources = RenamedFileSources(repoRoot, baseCommit, "*.cs");
         if (renamedSources is null)
         {
             return 1;
@@ -307,7 +312,7 @@ internal static class Program
         // alias lives in another file of the same project, so the suppression scan needs the files
         // grouped by project rather than as one flat list.
         var suppressionFailures = FindNewSuppressions(
-            repoRoot, baseRef, projects, configuration, rules!, renamedSources);
+            repoRoot, baseCommit, projects, configuration, rules!, renamedSources);
         foreach (var failure in suppressionFailures)
         {
             Console.Error.WriteLine($"ERROR: {failure}");
@@ -355,7 +360,7 @@ internal static class Program
             }
 
             foreach (var finding in FindSuspiciousRecordEqualityFindings(
-                         repoRoot, baseRef, projects, deletedFilesByProject))
+                         repoRoot, baseCommit, projects, deletedFilesByProject))
             {
                 if (exclusions.IsExcluded(finding))
                 {
@@ -504,6 +509,24 @@ internal static class Program
         return null;
     }
 
+    /// <summary>
+    /// Resolves the comparison commit once so file selection and every baseline read use the same
+    /// immutable revision, even when the configured ref is symbolic and moves during the run.
+    /// </summary>
+    internal static string? ResolveBaseCommit(string repoRoot, string baseRef)
+    {
+        var result = Run("git", ["merge-base", baseRef, "HEAD"], repoRoot);
+        if (result.ExitCode != 0 || string.IsNullOrWhiteSpace(result.StandardOutput))
+        {
+            Fail(
+                $"could not determine the merge base between '{baseRef}' and HEAD. "
+                + "Run 'git fetch' or set ANALYZER_BASE to a ref with common history.");
+            return null;
+        }
+
+        return result.StandardOutput.Trim();
+    }
+
     private static bool GitRefExists(string repoRoot, string reference) =>
         Run("git", ["rev-parse", "--verify", "--quiet", reference], repoRoot).ExitCode == 0;
 
@@ -646,7 +669,9 @@ internal static class Program
     /// <summary>
     /// The aliases that name <see cref="System.Diagnostics.CodeAnalysis.SuppressMessageAttribute"/> in
     /// a project's <c>global using</c> directives. The scan is project-wide because the alias is
-    /// declared in one file and used in another; generated folders are ignored.
+    /// declared in one file and used in another; generated folders are ignored. This is a best-effort
+    /// directory scan that does not evaluate MSBuild compile items; see
+    /// https://github.com/anton-makarevich/Sanet.SharpGate/issues/2.
     /// </summary>
     internal static List<string> FindProjectGlobalAliases(string repoRoot, string projectFile)
     {
@@ -656,12 +681,11 @@ internal static class Program
             return [];
         }
 
-        var compileScope = LoadCompileScope(repoRoot, projectFile);
         var aliases = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var path in Directory.EnumerateFiles(projectDirectory, "*.cs", SearchOption.AllDirectories))
         {
-            var relativePath = NormalizePath(Path.GetRelativePath(projectDirectory, path));
-            if (IsGeneratedPath(relativePath) || !compileScope.Includes(relativePath))
+            var relativePath = Path.GetRelativePath(projectDirectory, path);
+            if (IsGeneratedPath(relativePath))
             {
                 continue;
             }
@@ -671,21 +695,6 @@ internal static class Program
         }
 
         return [.. aliases];
-    }
-
-    private static ProjectCompileScope LoadCompileScope(string repoRoot, string projectFile)
-    {
-        var path = Path.Combine(repoRoot, projectFile);
-        try
-        {
-            return File.Exists(path)
-                ? ProjectCompileScope.Parse(File.ReadAllText(path))
-                : ProjectCompileScope.All;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return ProjectCompileScope.All;
-        }
     }
 
     private static bool IsGeneratedPath(string relativePath) =>
@@ -705,11 +714,8 @@ internal static class Program
         string baseRef,
         string projectFile)
     {
-        var normalizedProjectFile = NormalizePath(projectFile);
         var projectDirectory = NormalizePath(
-            Path.GetDirectoryName(normalizedProjectFile) ?? string.Empty);
-        var compileScope = ProjectCompileScope.Parse(
-            ReadAtBase(repoRoot, baseRef, normalizedProjectFile));
+            Path.GetDirectoryName(NormalizePath(projectFile)) ?? string.Empty);
 
         // git grep is line-oriented, so it must not be asked to match `global using`: C# allows the
         // two tokens on separate lines. The type name is a single token, so it finds every file that
@@ -736,7 +742,7 @@ internal static class Program
             if (prefix.Length > 0 && !file.StartsWith(prefix, StringComparison.Ordinal)) continue;
 
             var relativePath = file[prefix.Length..];
-            if (IsGeneratedPath(relativePath) || !compileScope.Includes(relativePath)) continue;
+            if (IsGeneratedPath(relativePath)) continue;
 
             var source = ReadAtBase(repoRoot, baseRef, file);
             if (source is null) continue;
@@ -745,146 +751,6 @@ internal static class Program
         }
 
         return [.. aliases];
-    }
-
-    private sealed class ProjectCompileScope
-    {
-        public static ProjectCompileScope All { get; } = new(true, [], []);
-
-        private readonly bool _includeByDefault;
-        private readonly IReadOnlyList<Regex> _includes;
-        private readonly IReadOnlyList<Regex> _removes;
-
-        private ProjectCompileScope(
-            bool includeByDefault,
-            IReadOnlyList<Regex> includes,
-            IReadOnlyList<Regex> removes)
-        {
-            _includeByDefault = includeByDefault;
-            _includes = includes;
-            _removes = removes;
-        }
-
-        public static ProjectCompileScope Parse(string? projectXml)
-        {
-            if (string.IsNullOrWhiteSpace(projectXml))
-            {
-                return All;
-            }
-
-            XDocument document;
-            try
-            {
-                document = XDocument.Parse(projectXml);
-            }
-            catch (System.Xml.XmlException)
-            {
-                return All;
-            }
-
-            var includeByDefault = true;
-            var includes = new List<Regex>();
-            var removes = new List<Regex>();
-            foreach (var element in document.Descendants())
-            {
-                var name = element.Name.LocalName;
-                if (name.Equals("EnableDefaultCompileItems", StringComparison.OrdinalIgnoreCase)
-                    || name.Equals("EnableDefaultItems", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (bool.TryParse(element.Value.Trim(), out var enabled))
-                    {
-                        includeByDefault = enabled;
-                    }
-                }
-                else if (name.Equals("Compile", StringComparison.OrdinalIgnoreCase))
-                {
-                    AddPatterns(includes, element.Attribute("Include")?.Value);
-                    AddPatterns(removes, element.Attribute("Exclude")?.Value);
-                    AddPatterns(removes, element.Attribute("Remove")?.Value);
-                }
-            }
-
-            return new ProjectCompileScope(includeByDefault, includes, removes);
-        }
-
-        public bool Includes(string relativePath)
-        {
-            var normalized = relativePath.Replace('\\', '/');
-            return (_includeByDefault || _includes.Any(pattern => pattern.IsMatch(normalized)))
-                   && !_removes.Any(pattern => pattern.IsMatch(normalized));
-        }
-
-        private static void AddPatterns(List<Regex> patterns, string? itemSpecs)
-        {
-            if (string.IsNullOrWhiteSpace(itemSpecs))
-            {
-                return;
-            }
-
-            foreach (var spec in itemSpecs.Split(
-                         ';',
-                         StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                if (spec.Contains("$(", StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                patterns.Add(CompileItemPatternToRegex(spec));
-            }
-        }
-
-        private static Regex CompileItemPatternToRegex(string pattern)
-        {
-            var normalized = pattern.Replace('\\', '/').Trim();
-            while (normalized.StartsWith("./", StringComparison.Ordinal))
-            {
-                normalized = normalized[2..];
-            }
-
-            var builder = new StringBuilder("^");
-            for (var index = 0; index < normalized.Length; index++)
-            {
-                var character = normalized[index];
-                if (character == '*')
-                {
-                    if (index + 1 < normalized.Length && normalized[index + 1] == '*')
-                    {
-                        while (index + 1 < normalized.Length && normalized[index + 1] == '*')
-                        {
-                            index++;
-                        }
-
-                        if (index + 1 < normalized.Length && normalized[index + 1] == '/')
-                        {
-                            index++;
-                            builder.Append("(?:.*/)?");
-                        }
-                        else
-                        {
-                            builder.Append(".*");
-                        }
-                    }
-                    else
-                    {
-                        builder.Append("[^/]*");
-                    }
-                }
-                else if (character == '?')
-                {
-                    builder.Append("[^/]");
-                }
-                else
-                {
-                    builder.Append(Regex.Escape(character.ToString()));
-                }
-            }
-
-            builder.Append('$');
-            return new Regex(
-                builder.ToString(),
-                RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
-        }
     }
 
     /// <summary>
@@ -945,9 +811,14 @@ internal static class Program
         return result.ExitCode == 0 ? result.StandardOutput : null;
     }
 
-    private sealed record SuppressionScan(
-        SortedDictionary<(string Rule, string Scope), int> Scopes,
-        IReadOnlyList<UnresolvableSuppression> Unresolvable);
+    private sealed class SuppressionScan(
+        SortedDictionary<(string Rule, string Scope), int> scopes,
+        IReadOnlyList<UnresolvableSuppression> unresolvable)
+    {
+        public SortedDictionary<(string Rule, string Scope), int> Scopes { get; } = scopes;
+
+        public IReadOnlyList<UnresolvableSuppression> Unresolvable { get; } = unresolvable;
+    }
 
     private sealed record UnresolvableSuppression(int Line, string Scope, string Kind, string Expression);
 
@@ -1761,12 +1632,23 @@ internal static class Program
 
     private sealed record RecordMemberCandidate(int Line, string Member, string Type);
 
-    private sealed record ParsedRecord(
-        int FileIndex,
-        int Line,
-        RecordIdentity Identity,
-        bool HasCustomEquality,
-        List<RecordMemberCandidate> Members);
+    private sealed class ParsedRecord(
+        int fileIndex,
+        int line,
+        RecordIdentity identity,
+        bool hasCustomEquality,
+        List<RecordMemberCandidate> members)
+    {
+        public int FileIndex { get; } = fileIndex;
+
+        public int Line { get; } = line;
+
+        public RecordIdentity Identity { get; } = identity;
+
+        public bool HasCustomEquality { get; } = hasCustomEquality;
+
+        public List<RecordMemberCandidate> Members { get; } = members;
+    }
 
     private static (int Open, int Close)? FindRecordPrimaryParameterRange(string code, int start)
     {
@@ -3051,7 +2933,26 @@ internal static class Program
         public string FullPath => Namespace.Length == 0 ? TypePath : $"{Namespace}.{TypePath}";
     }
 
-    private sealed record PragmaStatement(int Offset, int Depth, string Context, bool IsCertain, bool IsDisable, IReadOnlyList<string> Rules);
+    private sealed class PragmaStatement(
+        int offset,
+        int depth,
+        string context,
+        bool isCertain,
+        bool isDisable,
+        IReadOnlyList<string> rules)
+    {
+        public int Offset { get; } = offset;
+
+        public int Depth { get; } = depth;
+
+        public string Context { get; } = context;
+
+        public bool IsCertain { get; } = isCertain;
+
+        public bool IsDisable { get; } = isDisable;
+
+        public IReadOnlyList<string> Rules { get; } = rules;
+    }
 
     private static List<SourceLine> ReadLines(string code)
     {

@@ -7,15 +7,27 @@ namespace Sanet.SharpGate;
 /// <c>--config &lt;path&gt;</c>). Everything that differs between repositories lives here so the
 /// tool itself contains no repository-specific names or fallback project lists.
 /// </summary>
-internal sealed record AnalyzerGateConfiguration(
-    IReadOnlyList<string> AnalyzedProjectPrefixes,
-    IReadOnlyList<string> StyleOnlyProjectPrefixes,
-    IReadOnlyList<string> PlatformHeadPrefixes,
-    string CodeMetricsConfigPath,
-    string CodeMetricsConfigValidationProject,
-    string ExclusionsFile)
+internal sealed class AnalyzerGateConfiguration(
+    IReadOnlyList<string> analyzedProjectPrefixes,
+    IReadOnlyList<string> styleOnlyProjectPrefixes,
+    IReadOnlyList<string> platformHeadPrefixes,
+    string codeMetricsConfigPath,
+    string codeMetricsConfigValidationProject,
+    string exclusionsFile)
 {
     public const string DefaultRelativePath = "tools/analyzer-gate/config.json";
+
+    public IReadOnlyList<string> AnalyzedProjectPrefixes { get; } = analyzedProjectPrefixes;
+
+    public IReadOnlyList<string> StyleOnlyProjectPrefixes { get; } = styleOnlyProjectPrefixes;
+
+    public IReadOnlyList<string> PlatformHeadPrefixes { get; } = platformHeadPrefixes;
+
+    public string CodeMetricsConfigPath { get; } = codeMetricsConfigPath;
+
+    public string CodeMetricsConfigValidationProject { get; } = codeMetricsConfigValidationProject;
+
+    public string ExclusionsFile { get; } = exclusionsFile;
 
     public bool IsAnalyzedFile(string file) => Matches(AnalyzedProjectPrefixes, file);
 

@@ -136,6 +136,12 @@ for gated rules. Suppressions are keyed by rule and declaration identity (not li
 the scan handles aliases, constants, conditional compilation, attribute usage targets, scopes,
 multiline attributes, multiple attributes in one list, and partial records.
 
+Global alias discovery is currently best-effort: it scans non-generated `.cs` files under the
+project directory and does not evaluate MSBuild compile items (conditions, imported props/targets,
+explicit exclusions). Those limitations, along with the custom C# parsing, are tracked for a
+Roslyn/MSBuild-based refactor in
+[issue #2](https://github.com/anton-makarevich/Sanet.SharpGate/issues/2).
+
 `AG0001` reports record members (primary constructor parameters, properties, and fields) whose
 type is an array or a known collection type with reference-based equality. Records that declare
 explicit custom equality are skipped.

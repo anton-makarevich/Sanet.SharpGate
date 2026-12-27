@@ -151,6 +151,27 @@ public class GitDiffTests
     }
 
     [Fact]
+    public void ResolveBaseCommit_DivergedRef_ReturnsMergeBaseCommit()
+    {
+        using var workspace = new TempDirectory();
+        ProcessRunner.InitializeRepository(workspace.Root);
+        workspace.WriteFile("File.cs", "public class File;");
+        ProcessRunner.CommitAll(workspace.Root, "base");
+        var baseCommit = ProcessRunner.Run(workspace.Root, "git", ["rev-parse", "HEAD"]).Output.Trim();
+
+        ProcessRunner.RunGit(workspace.Root, "checkout", "--quiet", "-b", "feature");
+        workspace.WriteFile("Feature.cs", "public class Feature;");
+        ProcessRunner.CommitAll(workspace.Root, "feature");
+
+        ProcessRunner.RunGit(workspace.Root, "checkout", "--quiet", "main");
+        workspace.WriteFile("Main.cs", "public class Main;");
+        ProcessRunner.CommitAll(workspace.Root, "advance main");
+        ProcessRunner.RunGit(workspace.Root, "checkout", "--quiet", "feature");
+
+        Program.ResolveBaseCommit(workspace.Root, "main").ShouldBe(baseCommit);
+    }
+
+    [Fact]
     public void Relativize_NormalizesGeneratedPathsForWindowsAndLinuxSpellings()
     {
         using var workspace = new TempDirectory();
