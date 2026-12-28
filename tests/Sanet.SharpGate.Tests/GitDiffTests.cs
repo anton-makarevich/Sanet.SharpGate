@@ -118,6 +118,31 @@ public class GitDiffTests
     }
 
     [Fact]
+    public void RenamedFileSources_DoesNotFollowRenamesFromTheSameStage()
+    {
+        using var workspace = new TempDirectory();
+        ProcessRunner.InitializeRepository(workspace.Root);
+        workspace.WriteFile(
+            "src/App/A.cs",
+            "// baseline file A\npublic class Alpha { public int Value => 1; }\n");
+        workspace.WriteFile(
+            "src/App/AA.cs",
+            "// baseline file AA\npublic class AlsoAlpha { public int Value => 2; }\n");
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        ProcessRunner.RunGit(workspace.Root, "checkout", "--quiet", "-b", "feature");
+        ProcessRunner.RunGit(workspace.Root, "mv", "src/App/A.cs", "src/App/B.cs");
+        ProcessRunner.CommitAll(workspace.Root, "commit A to B");
+        ProcessRunner.RunGit(workspace.Root, "mv", "src/App/AA.cs", "src/App/A.cs");
+        ProcessRunner.RunGit(workspace.Root, "mv", "src/App/B.cs", "src/App/C.cs");
+
+        var renamed = Program.RenamedFileSources(workspace.Root, "main", "*.cs");
+
+        renamed.ShouldNotBeNull()["src/App/A.cs"].ShouldBe("src/App/AA.cs");
+        renamed["src/App/C.cs"].ShouldBe("src/App/A.cs");
+    }
+
+    [Fact]
     public void ResolveBase_ExplicitMissingBase_Fails()
     {
         using var workspace = new TempDirectory();

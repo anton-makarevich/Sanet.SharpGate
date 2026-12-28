@@ -61,20 +61,16 @@ internal sealed class RoslynProjectCompilation
     ];
 
     private RoslynProjectCompilation(
-        string? targetFramework,
         CSharpParseOptions parseOptions,
         IReadOnlySet<string> preprocessorSymbols,
         IReadOnlyDictionary<string, SyntaxTree> trees,
         CSharpCompilation compilation)
     {
-        TargetFramework = targetFramework;
         ParseOptions = parseOptions;
         PreprocessorSymbols = preprocessorSymbols;
         Trees = trees;
         Compilation = compilation;
     }
-
-    public string? TargetFramework { get; }
 
     public CSharpParseOptions ParseOptions { get; }
 
@@ -86,7 +82,7 @@ internal sealed class RoslynProjectCompilation
 
     public static RoslynProjectCompilation Create(
         string rootDirectory,
-        ProjectTargetEvaluation evaluation)
+        ProjectEvaluation evaluation)
     {
         var symbols = evaluation.DefineConstants
             .Where(symbol => !string.IsNullOrWhiteSpace(symbol))
@@ -103,7 +99,17 @@ internal sealed class RoslynProjectCompilation
             var path = Path.Combine(rootDirectory, file.Replace('/', Path.DirectorySeparatorChar));
             if (!File.Exists(path)) continue;
 
-            var source = File.ReadAllText(path);
+            string source;
+            try
+            {
+                source = File.ReadAllText(path);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                throw new ProjectEvaluationException(
+                    $"could not read compile item '{file}': {exception.Message}");
+            }
+
             var tree = CSharpSyntaxTree.ParseText(
                 SourceText.From(source),
                 parseOptions,
@@ -126,14 +132,13 @@ internal sealed class RoslynProjectCompilation
             "SharpGateProjectAnalysis",
             allTrees);
         return new RoslynProjectCompilation(
-            evaluation.TargetFramework,
             parseOptions,
             new HashSet<string>(symbols, StringComparer.Ordinal),
             trees,
             compilation);
     }
 
-    public static IReadOnlyList<string> GlobalUsingsLines(ProjectTargetEvaluation evaluation)
+    public static IReadOnlyList<string> GlobalUsingsLines(ProjectEvaluation evaluation)
     {
         var lines = new List<string>();
         foreach (var item in evaluation.Usings)

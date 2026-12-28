@@ -4,42 +4,20 @@ using System.Xml.Linq;
 
 namespace Sanet.SharpGate;
 
-internal sealed class ProjectEvaluation(IReadOnlyList<ProjectTargetEvaluation> targets)
-{
-    public static ProjectEvaluation Empty { get; } = new(
-        [new ProjectTargetEvaluation(null, [], new HashSet<string>(StringComparer.Ordinal), false, [])]);
-
-    public IReadOnlyList<ProjectTargetEvaluation> Targets { get; } = targets;
-
-    public ProjectTargetEvaluation? FindTarget(string? targetFramework) =>
-        Targets.FirstOrDefault(target => string.Equals(
-            target.TargetFramework ?? string.Empty,
-            targetFramework ?? string.Empty,
-            StringComparison.OrdinalIgnoreCase));
-
-    public static ProjectTargetEvaluation? MatchBaselineTarget(
-        ProjectEvaluation current,
-        ProjectEvaluation baseline,
-        ProjectTargetEvaluation currentTarget)
-    {
-        var match = baseline.FindTarget(currentTarget.TargetFramework);
-        if (match is not null) return match;
-
-        return current.Targets.Count == 1 && baseline.Targets.Count == 1
-            ? baseline.Targets[0]
-            : null;
-    }
-}
-
-internal sealed record ProjectUsing(string Name, string? Alias, bool Static);
-
-internal sealed class ProjectTargetEvaluation(
+internal sealed class ProjectEvaluation(
     string? targetFramework,
     IReadOnlyList<string> compileItems,
     IReadOnlySet<string> defineConstants,
     bool implicitUsings,
     IReadOnlyList<ProjectUsing> usings)
 {
+    public static ProjectEvaluation Empty { get; } = new(
+        null,
+        [],
+        new HashSet<string>(StringComparer.Ordinal),
+        false,
+        []);
+
     public string? TargetFramework { get; } = targetFramework;
 
     public IReadOnlyList<string> CompileItems { get; } = compileItems;
@@ -49,7 +27,23 @@ internal sealed class ProjectTargetEvaluation(
     public bool ImplicitUsings { get; } = implicitUsings;
 
     public IReadOnlyList<ProjectUsing> Usings { get; } = usings;
+
+    public ProjectEvaluation WithoutCompileItems(IEnumerable<string> excludedFiles)
+    {
+        var excluded = excludedFiles
+            .Select(Program.NormalizePath)
+            .ToHashSet(StringComparer.Ordinal);
+        if (excluded.Count == 0) return this;
+        return new ProjectEvaluation(
+            TargetFramework,
+            CompileItems.Where(file => !excluded.Contains(file)).ToList(),
+            DefineConstants,
+            ImplicitUsings,
+            Usings);
+    }
 }
+
+internal sealed record ProjectUsing(string Name, string? Alias, bool Static);
 
 internal sealed class ProjectEvaluationException(string message) : Exception(message);
 
@@ -72,12 +66,11 @@ internal static class MsBuildProjectEvaluator
         if (!File.Exists(projectPath))
         {
             return new ProjectEvaluation(
-                [new ProjectTargetEvaluation(
-                    null,
-                    EnumerateLegacySources(rootDirectory, Path.GetDirectoryName(projectPath) ?? rootDirectory),
-                    new HashSet<string>(StringComparer.Ordinal),
-                    false,
-                    [])]);
+                null,
+                EnumerateLegacySources(rootDirectory, Path.GetDirectoryName(projectPath) ?? rootDirectory),
+                new HashSet<string>(StringComparer.Ordinal),
+                false,
+                []);
         }
 
         var design = EvaluateWithMsBuild(
@@ -86,27 +79,23 @@ internal static class MsBuildProjectEvaluator
             projectFile,
             targetFramework: null,
             runSymbolTargets: false);
-        var targetFrameworks = string.IsNullOrEmpty(design.Target.TargetFramework)
-            ? SplitTargetFrameworks(design.TargetFrameworks)
-            : [design.Target.TargetFramework];
-        if (targetFrameworks.Count == 0)
+        if (string.IsNullOrEmpty(design.Target.TargetFramework)
+            && !string.IsNullOrWhiteSpace(design.TargetFrameworks))
         {
-            return new ProjectEvaluation([ApplyLegacyFallback(rootDirectory, projectPath, design.Target)]);
+            throw new ProjectEvaluationException(
+                $"multi-target projects are not supported: '{projectFile}' defines TargetFrameworks "
+                + $"'{design.TargetFrameworks}'. SharpGate intentionally supports single-target projects only.");
         }
 
-        var targets = new List<ProjectTargetEvaluation>();
-        foreach (var targetFramework in targetFrameworks)
-        {
-            var evaluation = EvaluateWithMsBuild(
+        var evaluation = string.IsNullOrEmpty(design.Target.TargetFramework)
+            ? design.Target
+            : EvaluateWithMsBuild(
                 rootDirectory,
                 projectPath,
                 projectFile,
-                targetFramework,
-                runSymbolTargets: true);
-            targets.Add(ApplyLegacyFallback(rootDirectory, projectPath, evaluation.Target));
-        }
-
-        return new ProjectEvaluation(targets);
+                design.Target.TargetFramework,
+                runSymbolTargets: true).Target;
+        return ApplyLegacyFallback(rootDirectory, projectPath, evaluation);
     }
 
     public static void Restore(string rootDirectory, string projectFile)
@@ -189,7 +178,7 @@ internal static class MsBuildProjectEvaluator
             var defineConstants = ReadDefineConstants(properties);
             var implicitUsings = ReadImplicitUsings(properties);
             var usings = ReadUsings(root);
-            var target = new ProjectTargetEvaluation(
+            var target = new ProjectEvaluation(
                 string.IsNullOrEmpty(currentTargetFramework) ? targetFramework : currentTargetFramework,
                 compileItems,
                 defineConstants,
@@ -301,12 +290,6 @@ internal static class MsBuildProjectEvaluator
         return string.Empty;
     }
 
-    private static List<string> SplitTargetFrameworks(string targetFrameworks) =>
-        targetFrameworks
-            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
     private static bool IsMissingSymbolTarget(ProcessResult result)
     {
         var details = result.StandardOutput + result.StandardError;
@@ -314,14 +297,14 @@ internal static class MsBuildProjectEvaluator
                && details.Contains(ImplicitSymbolsTarget, StringComparison.Ordinal);
     }
 
-    private static ProjectTargetEvaluation ApplyLegacyFallback(
+    private static ProjectEvaluation ApplyLegacyFallback(
         string rootDirectory,
         string projectPath,
-        ProjectTargetEvaluation evaluation)
+        ProjectEvaluation evaluation)
     {
         if (evaluation.CompileItems.Count == 0 && !UsesSdkOrExplicitCompileItems(projectPath))
         {
-            return new ProjectTargetEvaluation(
+            return new ProjectEvaluation(
                 evaluation.TargetFramework,
                 EnumerateLegacySources(rootDirectory, Path.GetDirectoryName(projectPath) ?? rootDirectory),
                 evaluation.DefineConstants,
@@ -430,7 +413,7 @@ internal static class MsBuildProjectEvaluator
             stderrTask.GetAwaiter().GetResult());
     }
 
-    private sealed record EvaluationResult(ProjectTargetEvaluation Target, string TargetFrameworks);
+    private sealed record EvaluationResult(ProjectEvaluation Target, string TargetFrameworks);
 
     private sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError);
 }
@@ -564,8 +547,8 @@ internal sealed class AnalysisContext : IDisposable
     private readonly Dictionary<string, ProjectEvaluation> _currentEvaluations = new(StringComparer.Ordinal);
     private readonly Dictionary<(string BaseRef, string Project), ProjectEvaluation> _baselineEvaluations = new();
     private readonly Dictionary<string, BaselineSnapshot> _snapshots = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, IReadOnlyList<RoslynProjectCompilation>> _currentCompilations = new(StringComparer.Ordinal);
-    private readonly Dictionary<(string BaseRef, string Project), IReadOnlyList<RoslynProjectCompilation>> _baselineCompilations = new();
+    private readonly Dictionary<string, RoslynProjectCompilation> _currentCompilations = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string BaseRef, string Project), RoslynProjectCompilation> _baselineCompilations = new();
     private readonly Dictionary<string, Dictionary<string, string>> _renamedProjects = new(StringComparer.Ordinal);
     private readonly HashSet<(string BaseRef, string Project)> _restoredBaselineProjects = [];
 
@@ -617,33 +600,30 @@ internal sealed class AnalysisContext : IDisposable
 
     public string GetBaselineRoot(string baseRef) => GetSnapshot(baseRef).Root;
 
-    public IReadOnlyList<RoslynProjectCompilation> GetCurrentCompilations(string project)
+    public RoslynProjectCompilation GetCurrentCompilation(string project)
     {
         var key = Program.NormalizePath(project);
-        if (!_currentCompilations.TryGetValue(key, out var compilations))
+        if (!_currentCompilations.TryGetValue(key, out var compilation))
         {
-            compilations = EvaluateCurrent(key).Targets
-                .Select(target => RoslynProjectCompilation.Create(RepoRoot, target))
-                .ToList();
-            _currentCompilations[key] = compilations;
+            compilation = RoslynProjectCompilation.Create(RepoRoot, EvaluateCurrent(key));
+            _currentCompilations[key] = compilation;
         }
 
-        return compilations;
+        return compilation;
     }
 
-    public IReadOnlyList<RoslynProjectCompilation> GetBaselineCompilations(string baseRef, string project)
+    public RoslynProjectCompilation GetBaselineCompilation(string baseRef, string project)
     {
         var key = (baseRef, Program.NormalizePath(project));
-        if (!_baselineCompilations.TryGetValue(key, out var compilations))
+        if (!_baselineCompilations.TryGetValue(key, out var compilation))
         {
-            var baselineRoot = GetBaselineRoot(baseRef);
-            compilations = EvaluateBaseline(baseRef, key.Item2).Targets
-                .Select(target => RoslynProjectCompilation.Create(baselineRoot, target))
-                .ToList();
-            _baselineCompilations[key] = compilations;
+            compilation = RoslynProjectCompilation.Create(
+                GetBaselineRoot(baseRef),
+                EvaluateBaseline(baseRef, key.Item2));
+            _baselineCompilations[key] = compilation;
         }
 
-        return compilations;
+        return compilation;
     }
 
     public void Dispose()

@@ -124,8 +124,8 @@ internal static class SuppressionScanner
         var failures = new List<string>();
         foreach (var (project, files) in projects)
         {
-            var currentCompilations = context.GetCurrentCompilations(project);
-            var baselineCompilations = context.GetBaselineCompilations(baseRef, project);
+            var currentCompilation = context.GetCurrentCompilation(project);
+            var baselineCompilation = context.GetBaselineCompilation(baseRef, project);
             var baselineRoot = context.GetBaselineRoot(baseRef);
             var gatedRules = configuration.IsStyleOnlyProject(project)
                 ? rules.StyleOnlyGatedRules
@@ -140,30 +140,17 @@ internal static class SuppressionScanner
                 var baselinePath = renamedSources.TryGetValue(file, out var originalPath)
                     ? originalPath
                     : file;
-                var fileFailures = new SortedSet<string>(StringComparer.Ordinal);
-                foreach (var currentCompilation in currentCompilations)
-                {
-                    var currentScan = ScanProjectFile(
-                        currentSource,
-                        file,
-                        gatedRules,
-                        currentCompilation);
-                    var baselineCompilation = FindBaselineCompilation(
-                        currentCompilations,
-                        baselineCompilations,
-                        currentCompilation);
-                    var baselineScan = ScanBaselineFile(
-                        baselinePath,
-                        baselineRoot,
-                        gatedRules,
-                        baselineCompilation);
-                    foreach (var failure in Compare(file, baselineScan, currentScan))
-                    {
-                        fileFailures.Add(failure);
-                    }
-                }
-
-                failures.AddRange(fileFailures);
+                var currentScan = ScanProjectFile(
+                    currentSource,
+                    file,
+                    gatedRules,
+                    currentCompilation);
+                var baselineScan = ScanBaselineFile(
+                    baselinePath,
+                    baselineRoot,
+                    gatedRules,
+                    baselineCompilation);
+                failures.AddRange(Compare(file, baselineScan, currentScan));
             }
         }
 
@@ -175,13 +162,8 @@ internal static class SuppressionScanner
         string projectFile,
         AnalysisContext context)
     {
-        var aliases = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var compilation in context.GetCurrentCompilations(projectFile))
-        {
-            aliases.UnionWith(FindGlobalAliases(compilation));
-        }
-
-        return [.. aliases];
+        var compilation = context.GetCurrentCompilation(projectFile);
+        return FindGlobalAliases(compilation);
     }
 
     public static List<string> FindBaselineProjectGlobalAliases(
@@ -190,13 +172,8 @@ internal static class SuppressionScanner
         string projectFile,
         AnalysisContext context)
     {
-        var aliases = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var compilation in context.GetBaselineCompilations(baseRef, projectFile))
-        {
-            aliases.UnionWith(FindGlobalAliases(compilation));
-        }
-
-        return [.. aliases];
+        var compilation = context.GetBaselineCompilation(baseRef, projectFile);
+        return FindGlobalAliases(compilation);
     }
 
     private static SuppressionScanResult ScanProjectFile(
@@ -228,30 +205,12 @@ internal static class SuppressionScanner
             aliases: null);
     }
 
-    private static RoslynProjectCompilation? FindBaselineCompilation(
-        IReadOnlyList<RoslynProjectCompilation> currentCompilations,
-        IReadOnlyList<RoslynProjectCompilation> baselineCompilations,
-        RoslynProjectCompilation currentCompilation)
-    {
-        var match = baselineCompilations.FirstOrDefault(compilation =>
-            string.Equals(
-                compilation.TargetFramework ?? string.Empty,
-                currentCompilation.TargetFramework ?? string.Empty,
-                StringComparison.OrdinalIgnoreCase));
-        if (match is not null) return match;
-
-        return currentCompilations.Count == 1 && baselineCompilations.Count == 1
-            ? baselineCompilations[0]
-            : null;
-    }
-
     private static SuppressionScanResult? ScanBaselineFile(
         string baselinePath,
         string baselineRoot,
         IReadOnlyCollection<string> gatedRules,
-        RoslynProjectCompilation? baselineCompilation)
+        RoslynProjectCompilation baselineCompilation)
     {
-        if (baselineCompilation is null) return null;
         if (baselineCompilation.Trees.TryGetValue(baselinePath, out var baselineTree))
         {
             return Scan(

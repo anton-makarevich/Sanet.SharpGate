@@ -281,7 +281,7 @@ public class MsBuildProjectEvaluationTests
     }
 
     [Fact]
-    public void FindNewSuppressions_AnalyzesEveryTargetFramework()
+    public void Evaluate_MultiTargetProject_ThrowsClearError()
     {
         using var workspace = new TempDirectory();
         workspace.WriteFile(
@@ -290,29 +290,16 @@ public class MsBuildProjectEvaluationTests
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
-                <DefineConstants Condition="'$(TargetFramework)' == 'net11.0'">$(DefineConstants);FEATURE</DefineConstants>
               </PropertyGroup>
             </Project>
             """);
         workspace.WriteFile("src/App/Example.cs", "public class Example;\n");
-        ProcessRunner.InitializeRepository(workspace.Root);
-        ProcessRunner.CommitAll(workspace.Root, "baseline");
 
-        workspace.WriteFile(
-            "src/App/Example.cs",
-            """
-            public class Example
-            {
-            #if FEATURE
-                [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1506:Avoid excessive class coupling")]
-                public void Run() { }
-            #endif
-            }
-            """);
+        var exception = Should.Throw<ProjectEvaluationException>(
+            () => MsBuildProjectEvaluator.Evaluate(workspace.Root, "src/App/App.csproj"));
 
-        var failures = FindNewSuppressions(workspace.Root, "HEAD", "src/App/App.csproj", "src/App/Example.cs");
-
-        failures.ShouldHaveSingleItem().ShouldContain("CA1506");
+        exception.Message.ShouldContain("multi-target projects are not supported");
+        exception.Message.ShouldContain("net10.0;net11.0");
     }
 
     [Fact]
@@ -490,7 +477,7 @@ public class MsBuildProjectEvaluationTests
     }
 
     [Fact]
-    public void FindSuspiciousRecordEqualityFindings_AnalyzesEveryTargetFramework()
+    public void FindSuspiciousRecordEqualityFindings_DeletionOnlyDiffUsesRestoredSettingsForCurrent()
     {
         using var workspace = new TempDirectory();
         workspace.WriteFile(
@@ -498,30 +485,56 @@ public class MsBuildProjectEvaluationTests
             """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
-                <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
-                <DefineConstants Condition="'$(TargetFramework)' == 'net11.0'">$(DefineConstants);FEATURE</DefineConstants>
+                <TargetFramework>net11.0</TargetFramework>
               </PropertyGroup>
             </Project>
             """);
-        workspace.WriteFile("src/App/Example.cs", "public class Example;\n");
-        ProcessRunner.InitializeRepository(workspace.Root);
-        ProcessRunner.CommitAll(workspace.Root, "baseline");
-
         workspace.WriteFile(
-            "src/App/Example.cs",
+            "src/App/Directory.Build.targets",
             """
-            #if FEATURE
-            public record Example(List<int> Items);
+            <Project>
+              <Target Name="WriteRestoredProps" AfterTargets="Restore">
+                <WriteLinesToFile File="$(MSBuildProjectDirectory)/obj/restored.props" Lines="&lt;Project&gt;&lt;PropertyGroup&gt;&lt;DefineConstants&gt;RESTORED&lt;/DefineConstants&gt;&lt;/PropertyGroup&gt;&lt;/Project&gt;" Overwrite="true" />
+              </Target>
+              <Import Project="obj/restored.props" Condition="Exists('obj/restored.props')" />
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/Member.cs",
+            """
+            namespace Sample;
+
+            public partial record Example(List<int> Items);
+            """);
+        workspace.WriteFile(
+            "src/App/Equality.cs",
+            """
+            namespace Sample;
+
+            #if RESTORED
+            public partial record Example
+            {
+                public virtual bool Equals(Example? other) => other is not null;
+                public override int GetHashCode() => 0;
+            }
             #endif
             """);
+        workspace.WriteFile("src/App/Unrelated.cs", "public class Unrelated;\n");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+        File.Delete(Path.Combine(workspace.Root, "src", "App", "Unrelated.cs"));
 
+        var deletedFiles = new SortedDictionary<string, List<string>>(StringComparer.Ordinal)
+        {
+            ["src/App/App.csproj"] = ["src/App/Unrelated.cs"]
+        };
         var findings = Program.FindSuspiciousRecordEqualityFindings(
             workspace.Root,
             "HEAD",
-            ProjectMap("src/App/App.csproj", "src/App/Example.cs"),
-            new SortedDictionary<string, List<string>>(StringComparer.Ordinal));
+            new SortedDictionary<string, List<string>>(StringComparer.Ordinal),
+            deletedFiles);
 
-        findings.ShouldHaveSingleItem().Message.ShouldContain("'Items'");
+        findings.ShouldBeEmpty();
     }
 
     [Fact]
@@ -700,7 +713,7 @@ public class MsBuildProjectEvaluationTests
         var findings = Program.FindSuspiciousRecordEqualityFindings(
             workspace.Root,
             "HEAD",
-            ProjectMap("src/App/App.csproj", "src/App/Member.cs"),
+            new SortedDictionary<string, List<string>>(StringComparer.Ordinal),
             deletedFiles);
 
         findings.ShouldHaveSingleItem().Message.ShouldContain("'Items'");

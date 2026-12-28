@@ -486,11 +486,15 @@ internal static class Program
 
         var mapping = new Dictionary<string, string>(StringComparer.Ordinal);
         AddRenames(committed, mapping);
-        AddRenames(uncommitted, mapping);
+        var committedMapping = new Dictionary<string, string>(mapping, StringComparer.Ordinal);
+        AddRenames(uncommitted, mapping, committedMapping);
         return mapping;
     }
 
-    private static void AddRenames(string text, Dictionary<string, string> mapping)
+    private static void AddRenames(
+        string text,
+        Dictionary<string, string> mapping,
+        IReadOnlyDictionary<string, string>? previousMappings = null)
     {
         var tokens = NullSeparated(text).ToList();
         for (var index = 0; index + 2 < tokens.Count; index += 3)
@@ -501,7 +505,9 @@ internal static class Program
             var newPath = NormalizePath(tokens[index + 2]);
             var sourcePath = oldPath;
             var visited = new HashSet<string>(StringComparer.Ordinal);
-            while (mapping.TryGetValue(sourcePath, out var previous) && visited.Add(sourcePath))
+            while (previousMappings is not null
+                   && previousMappings.TryGetValue(sourcePath, out var previous)
+                   && visited.Add(sourcePath))
             {
                 sourcePath = previous;
             }
@@ -642,73 +648,64 @@ internal static class Program
             .ToList();
 
         var results = new List<Finding>();
-        var seen = new HashSet<Finding>();
         foreach (var project in touchedProjects)
         {
-            var currentEvaluation = context.EvaluateCurrent(project);
             var baselineEvaluation = context.EvaluateBaseline(baseRef, project);
             var baselineRoot = context.GetBaselineRoot(baseRef);
             IReadOnlyList<string> changedProjectFiles = projects.TryGetValue(project, out var projectFiles)
                 ? projectFiles.Select(NormalizePath).ToList()
                 : [];
+            var currentEvaluation = projects.ContainsKey(project)
+                ? context.EvaluateCurrent(project)
+                : baselineEvaluation.WithoutCompileItems(
+                    deletedFiles.TryGetValue(project, out var deletedProjectFiles)
+                        ? deletedProjectFiles
+                        : []);
 
-            foreach (var currentTarget in currentEvaluation.Targets)
+            var headFiles = new List<string>();
+            var headSources = new List<string?>();
+            var headCandidates = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var file in currentEvaluation.CompileItems.Concat(changedProjectFiles))
             {
-                var baselineTarget = ProjectEvaluation.MatchBaselineTarget(
-                    currentEvaluation,
-                    baselineEvaluation,
-                    currentTarget);
-                var headFiles = new List<string>();
-                var headSources = new List<string?>();
-                var headCandidates = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var file in currentTarget.CompileItems.Concat(changedProjectFiles))
-                {
-                    if (!headCandidates.Add(file)) continue;
-                    headFiles.Add(file);
-                    var path = Path.Combine(repoRoot, file.Replace('/', Path.DirectorySeparatorChar));
-                    headSources.Add(File.Exists(path) ? File.ReadAllText(path) : null);
-                }
+                if (!headCandidates.Add(file)) continue;
+                headFiles.Add(file);
+                var path = Path.Combine(repoRoot, file.Replace('/', Path.DirectorySeparatorChar));
+                headSources.Add(File.Exists(path) ? File.ReadAllText(path) : null);
+            }
 
-                var baseSources = new List<string?>();
-                var baseCandidates = new HashSet<string>(StringComparer.Ordinal);
-                var baselineFiles = baselineTarget?.CompileItems ?? [];
-                foreach (var file in baselineFiles.Concat(changedProjectFiles))
-                {
-                    if (!baseCandidates.Add(file)) continue;
-                    var path = Path.Combine(baselineRoot, file.Replace('/', Path.DirectorySeparatorChar));
-                    baseSources.Add(File.Exists(path) ? File.ReadAllText(path) : null);
-                }
+            var baseSources = new List<string?>();
+            var baseCandidates = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var file in baselineEvaluation.CompileItems.Concat(changedProjectFiles))
+            {
+                if (!baseCandidates.Add(file)) continue;
+                var path = Path.Combine(baselineRoot, file.Replace('/', Path.DirectorySeparatorChar));
+                baseSources.Add(File.Exists(path) ? File.ReadAllText(path) : null);
+            }
 
-                var analyzedIndices = headFiles
-                    .Select((file, index) => (File: file, Index: index))
-                    .Where(item => analyzedFiles.Contains(item.File))
-                    .Select(item => item.Index)
-                    .ToHashSet();
+            var analyzedIndices = headFiles
+                .Select((file, index) => (File: file, Index: index))
+                .Where(item => analyzedFiles.Contains(item.File))
+                .Select(item => item.Index)
+                .ToHashSet();
 
-                var findings = RecordEqualityAnalyzer.FindSuspiciousRecordMembersInChanges(
-                    headSources,
-                    Enumerable.Repeat(0, headSources.Count).ToList(),
-                    baseSources,
-                    Enumerable.Repeat(0, baseSources.Count).ToList(),
-                    analyzedIndices,
-                    currentTarget.DefineConstants,
-                    baselineTarget?.DefineConstants ?? new HashSet<string>(StringComparer.Ordinal),
-                    RoslynProjectCompilation.GlobalUsingsLines(currentTarget),
-                    baselineTarget is null
-                        ? null
-                        : RoslynProjectCompilation.GlobalUsingsLines(baselineTarget));
-                foreach (var finding in findings)
-                {
-                    var result = new Finding(
+            var findings = RecordEqualityAnalyzer.FindSuspiciousRecordMembersInChanges(
+                headSources,
+                Enumerable.Repeat(0, headSources.Count).ToList(),
+                baseSources,
+                Enumerable.Repeat(0, baseSources.Count).ToList(),
+                analyzedIndices,
+                currentEvaluation.DefineConstants,
+                baselineEvaluation.DefineConstants,
+                RoslynProjectCompilation.GlobalUsingsLines(currentEvaluation),
+                RoslynProjectCompilation.GlobalUsingsLines(baselineEvaluation));
+            foreach (var finding in findings)
+            {
+                results.Add(
+                    new Finding(
                         headFiles[finding.FileIndex],
                         finding.Line,
                         SuspiciousRecordEqualityRule,
-                        SuspiciousRecordEqualityMessage(finding.Record, finding.Member, finding.Type));
-                    if (seen.Add(result))
-                    {
-                        results.Add(result);
-                    }
-                }
+                        SuspiciousRecordEqualityMessage(finding.Record, finding.Member, finding.Type)));
             }
         }
 
@@ -1166,14 +1163,14 @@ internal static class Program
         if (runAnalyzers
             && !RunFormatPass(
                 repoRoot, project, files, "analyzers",
-                Path.Combine(reportDirectory, "analyzers"), noRestore: false, out findings))
+                Path.Combine(reportDirectory, "analyzers"), noRestore: true, out findings))
         {
             return false;
         }
 
         if (!RunFormatPass(
                 repoRoot, project, files, "style",
-                Path.Combine(reportDirectory, "style"), noRestore: runAnalyzers, out var styleFindings))
+                Path.Combine(reportDirectory, "style"), noRestore: true, out var styleFindings))
         {
             return false;
         }
