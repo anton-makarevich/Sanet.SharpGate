@@ -49,27 +49,32 @@ internal static class RoslynReferences
 
 internal sealed class RoslynProjectCompilation
 {
-    private const string ImplicitUsingsSource = """
-        global using System;
-        global using System.Collections.Generic;
-        global using System.IO;
-        global using System.Linq;
-        global using System.Net.Http;
-        global using System.Threading;
-        global using System.Threading.Tasks;
-        """;
+    private static readonly string[] DefaultImplicitUsingsLines =
+    [
+        "global using System;",
+        "global using System.Collections.Generic;",
+        "global using System.IO;",
+        "global using System.Linq;",
+        "global using System.Net.Http;",
+        "global using System.Threading;",
+        "global using System.Threading.Tasks;"
+    ];
 
     private RoslynProjectCompilation(
+        string? targetFramework,
         CSharpParseOptions parseOptions,
         IReadOnlySet<string> preprocessorSymbols,
         IReadOnlyDictionary<string, SyntaxTree> trees,
         CSharpCompilation compilation)
     {
+        TargetFramework = targetFramework;
         ParseOptions = parseOptions;
         PreprocessorSymbols = preprocessorSymbols;
         Trees = trees;
         Compilation = compilation;
     }
+
+    public string? TargetFramework { get; }
 
     public CSharpParseOptions ParseOptions { get; }
 
@@ -79,7 +84,9 @@ internal sealed class RoslynProjectCompilation
 
     public CSharpCompilation Compilation { get; }
 
-    public static RoslynProjectCompilation Create(string rootDirectory, ProjectEvaluation evaluation)
+    public static RoslynProjectCompilation Create(
+        string rootDirectory,
+        ProjectTargetEvaluation evaluation)
     {
         var symbols = evaluation.DefineConstants
             .Where(symbol => !string.IsNullOrWhiteSpace(symbol))
@@ -105,23 +112,54 @@ internal sealed class RoslynProjectCompilation
             allTrees.Add(tree);
         }
 
-        if (evaluation.ImplicitUsings)
+        var globalUsings = GlobalUsingsLines(evaluation);
+        if (globalUsings.Count > 0)
         {
             allTrees.Add(
                 CSharpSyntaxTree.ParseText(
-                    SourceText.From(ImplicitUsingsSource),
+                    SourceText.From(string.Join('\n', globalUsings)),
                     parseOptions,
-                    path: "<implicit-usings>.cs"));
+                    path: "<global-usings>.cs"));
         }
 
         var compilation = RoslynReferences.CreateCompilation(
             "SharpGateProjectAnalysis",
             allTrees);
         return new RoslynProjectCompilation(
+            evaluation.TargetFramework,
             parseOptions,
             new HashSet<string>(symbols, StringComparer.Ordinal),
             trees,
             compilation);
+    }
+
+    public static IReadOnlyList<string> GlobalUsingsLines(ProjectTargetEvaluation evaluation)
+    {
+        var lines = new List<string>();
+        foreach (var item in evaluation.Usings)
+        {
+            if (string.IsNullOrWhiteSpace(item.Name)) continue;
+
+            if (!string.IsNullOrWhiteSpace(item.Alias))
+            {
+                lines.Add($"global using {item.Alias} = {item.Name};");
+            }
+            else if (item.Static)
+            {
+                lines.Add($"global using static {item.Name};");
+            }
+            else
+            {
+                lines.Add($"global using {item.Name};");
+            }
+        }
+
+        if (lines.Count == 0 && evaluation.ImplicitUsings)
+        {
+            lines.AddRange(DefaultImplicitUsingsLines);
+        }
+
+        return lines;
     }
 
     public CSharpCompilation AddExtraFile(string path, string source, out SyntaxTree tree)

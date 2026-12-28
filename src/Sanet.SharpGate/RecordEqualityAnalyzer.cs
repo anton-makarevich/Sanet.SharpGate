@@ -58,9 +58,10 @@ internal static class RecordEqualityAnalyzer
         FindSuspiciousRecordMembersInSources(
             IReadOnlyList<string?> sources,
             IReadOnlyList<int>? sourceScopes = null,
-            IReadOnlyCollection<string>? predefinedSymbols = null)
+            IReadOnlyCollection<string>? predefinedSymbols = null,
+            IReadOnlyCollection<string>? globalUsings = null)
     {
-        var records = ParseRecords(sources, sourceScopes, predefinedSymbols);
+        var records = ParseRecords(sources, sourceScopes, predefinedSymbols, globalUsings);
         var explicitEqualityRecords = records
             .Where(record => record.HasCustomEquality)
             .Select(record => record.Identity)
@@ -90,14 +91,20 @@ internal static class RecordEqualityAnalyzer
             IReadOnlyList<int> baseTouchedScopes,
             IReadOnlySet<int> analyzedFileIndices,
             IReadOnlyCollection<string>? headPredefinedSymbols = null,
-            IReadOnlyCollection<string>? basePredefinedSymbols = null)
+            IReadOnlyCollection<string>? basePredefinedSymbols = null,
+            IReadOnlyCollection<string>? headGlobalUsings = null,
+            IReadOnlyCollection<string>? baseGlobalUsings = null)
     {
-        var records = ParseRecords(headSources, headScopes, headPredefinedSymbols);
+        var records = ParseRecords(headSources, headScopes, headPredefinedSymbols, headGlobalUsings);
         var headEquality = records
             .Where(record => record.HasCustomEquality)
             .Select(record => record.Identity)
             .ToHashSet();
-        var baseEquality = ParseRecords(baseTouchedSources, baseTouchedScopes, basePredefinedSymbols)
+        var baseEquality = ParseRecords(
+                baseTouchedSources,
+                baseTouchedScopes,
+                basePredefinedSymbols,
+                baseGlobalUsings)
             .Where(record => record.HasCustomEquality)
             .Select(record => record.Identity)
             .ToHashSet();
@@ -129,7 +136,8 @@ internal static class RecordEqualityAnalyzer
     private static List<ParsedRecord> ParseRecords(
         IReadOnlyList<string?> sources,
         IReadOnlyList<int>? sourceScopes,
-        IReadOnlyCollection<string>? predefinedSymbols)
+        IReadOnlyCollection<string>? predefinedSymbols,
+        IReadOnlyCollection<string>? globalUsings)
     {
         var records = new List<ParsedRecord>();
         var parsedFiles = new List<(int FileIndex, int Scope, SyntaxTree Tree)>();
@@ -172,9 +180,23 @@ internal static class RecordEqualityAnalyzer
 
         if (parsedFiles.Count == 0) return records;
 
-        var compilation = RoslynReferences.CreateCompilation(
-            "SharpGateRecordAnalysis",
-            parsedFiles.Select(file => file.Tree));
+        var trees = parsedFiles.Select(file => file.Tree).ToList();
+        if (globalUsings is { Count: > 0 })
+        {
+            var globalUsingSource = string.Join(
+                '\n',
+                globalUsings.Where(usingLine => !string.IsNullOrWhiteSpace(usingLine)));
+            if (globalUsingSource.Length > 0)
+            {
+                trees.Add(
+                    CSharpSyntaxTree.ParseText(
+                        SourceText.From(globalUsingSource),
+                        parseOptions,
+                        path: "<global-usings>.cs"));
+            }
+        }
+
+        var compilation = RoslynReferences.CreateCompilation("SharpGateRecordAnalysis", trees);
 
         foreach (var (fileIndex, scope, tree) in parsedFiles)
         {
@@ -343,7 +365,6 @@ internal static class RecordEqualityAnalyzer
         if (resolved is IArrayTypeSymbol) return true;
 
         if (resolved is INamedTypeSymbol nullable
-            && typeSyntax is NullableTypeSyntax
             && nullable.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T
             && nullable.TypeArguments.Length == 1)
         {
@@ -400,7 +421,8 @@ internal static class RecordEqualityAnalyzer
             node.Ancestors()
                 .OfType<BaseNamespaceDeclarationSyntax>()
                 .Reverse()
-                .Select(namespaceDeclaration => Compact(namespaceDeclaration.Name.ToString()))
+                .Select(namespaceDeclaration => Compact(string.Concat(
+                    namespaceDeclaration.Name.DescendantTokens().Select(token => token.Text))))
                 .Where(name => name.Length > 0));
 
     private static string GetContainingTypePath(SyntaxNode node) =>
@@ -409,7 +431,9 @@ internal static class RecordEqualityAnalyzer
             node.Ancestors()
                 .OfType<TypeDeclarationSyntax>()
                 .Reverse()
-                .Select(type => type.Identifier.ValueText)
+                .Select(type => type.TypeParameterList is { Parameters.Count: > 0 } parameters
+                    ? $"{type.Identifier.ValueText}`{parameters.Parameters.Count}"
+                    : type.Identifier.ValueText)
                 .Where(name => name.Length > 0));
 
     private static int LineAt(SyntaxTree tree, int offset)

@@ -1994,4 +1994,33 @@ public class SuppressionScanTests
 
         failures.ShouldHaveSingleItem().ShouldContain("AG0001");
     }
+
+    [Fact]
+    public void FindNewSuppressionsIn_NamespaceCommentTrivia_KeepsTheSameScope()
+    {
+        const string baseline = """
+            namespace A.B
+            {
+                public class Example
+                {
+                #pragma warning disable S3776
+                    public void Run() { }
+                #pragma warning restore S3776
+                }
+            }
+            """;
+        const string current = """
+            namespace A/*comment*/.B
+            {
+                public class Example
+                {
+                #pragma warning disable S3776
+                    public void Run() { }
+                #pragma warning restore S3776
+                }
+            }
+            """;
+
+        FindSuppressionsIn("Example.cs", baseline, current).ShouldBeEmpty();
+    }
 }

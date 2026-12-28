@@ -95,6 +95,61 @@ public class CliSmokeTests
         result.Output.ShouldNotContain("matched no finding");
     }
 
+    [Fact]
+    public void Cli_RestoresProjectsBeforeEvaluatingCustomChecks()
+    {
+        using var workspace = new TempDirectory();
+        ProcessRunner.InitializeRepository(workspace.Root);
+        workspace.WriteFile("tools/analyzer-gate/config.json", ValidConfig);
+        workspace.WriteFile(
+            ".editorconfig",
+            """
+            root = true
+
+            [*.cs]
+            dotnet_diagnostic.CA1506.severity = warning
+            """);
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/Directory.Build.targets",
+            """
+            <Project>
+              <Target Name="WriteRestoredProps" AfterTargets="Restore">
+                <WriteLinesToFile File="$(MSBuildProjectDirectory)/obj/restored.props" Lines="&lt;Project&gt;&lt;PropertyGroup&gt;&lt;DefineConstants&gt;RESTORED&lt;/DefineConstants&gt;&lt;/PropertyGroup&gt;&lt;/Project&gt;" Overwrite="true" />
+              </Target>
+              <Import Project="obj/restored.props" Condition="Exists('obj/restored.props')" />
+            </Project>
+            """);
+        workspace.WriteFile("src/App/Example.cs", "public class Example;\n");
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        workspace.WriteFile(
+            "src/App/Example.cs",
+            """
+            public class Example
+            {
+            #if RESTORED
+                [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1506:Avoid excessive class coupling")]
+                public void Run() { }
+            #endif
+            }
+            """);
+
+        var result = RunTool(workspace.Root, "src/App/Example.cs");
+
+        result.ExitCode.ShouldBe(1);
+        result.Output.ShouldContain("CA1506");
+        result.Output.ShouldContain("if:RESTORED:true");
+    }
+
     private static (int ExitCode, string Output) RunTool(string workingDirectory, params string[] arguments)
     {
         var dll = typeof(Program).Assembly.Location;

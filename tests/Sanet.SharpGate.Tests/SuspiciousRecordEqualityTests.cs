@@ -566,4 +566,66 @@ public class SuspiciousRecordEqualityTests
             .ShouldHaveSingleItem()
             .Member.ShouldBe("Items");
     }
+
+    [Fact]
+    public void IgnoresContainingTypeWithDifferentGenericArity()
+    {
+        const string source = """
+            namespace Sample;
+
+            public class Outer<T>
+            {
+                public record R(List<int> X)
+                {
+                    public virtual bool Equals(R? other) => other is not null;
+                    public override int GetHashCode() => 0;
+                }
+            }
+
+            public class Outer
+            {
+                public record R(List<int> Y);
+            }
+            """;
+
+        Program.FindSuspiciousRecordMembers(source)
+            .ShouldHaveSingleItem()
+            .Member.ShouldBe("Y");
+    }
+
+    [Fact]
+    public void FindsNullableAliasCollectionMember()
+    {
+        const string source = """
+            using ImmutableArray = System.Collections.Immutable.ImmutableArray<int>?;
+
+            public record Example(ImmutableArray Items);
+            """;
+
+        Program.FindSuspiciousRecordMembers(source)
+            .ShouldHaveSingleItem()
+            .Member.ShouldBe("Items");
+    }
+
+    [Fact]
+    public void MatchesPartialRecordsAcrossNamespaceTrivia()
+    {
+        const string memberSource = """
+            namespace A/*comment*/.B;
+
+            public partial record Example(List<int> Items);
+            """;
+        const string equalitySource = """
+            namespace A.B;
+
+            public partial record Example
+            {
+                public virtual bool Equals(Example? other) => other is not null;
+                public override int GetHashCode() => 0;
+            }
+            """;
+
+        Program.FindSuspiciousRecordMembersInSources([memberSource, equalitySource])
+            .ShouldBeEmpty();
+    }
 }

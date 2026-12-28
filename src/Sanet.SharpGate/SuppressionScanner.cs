@@ -124,8 +124,8 @@ internal static class SuppressionScanner
         var failures = new List<string>();
         foreach (var (project, files) in projects)
         {
-            var currentCompilation = context.GetCurrentCompilation(project);
-            var baselineCompilation = context.GetBaselineCompilation(baseRef, project);
+            var currentCompilations = context.GetCurrentCompilations(project);
+            var baselineCompilations = context.GetBaselineCompilations(baseRef, project);
             var baselineRoot = context.GetBaselineRoot(baseRef);
             var gatedRules = configuration.IsStyleOnlyProject(project)
                 ? rules.StyleOnlyGatedRules
@@ -137,41 +137,34 @@ internal static class SuppressionScanner
                 if (!File.Exists(currentPath)) continue;
 
                 var currentSource = File.ReadAllText(currentPath);
-                var currentScan = ScanProjectFile(
-                    currentSource,
-                    file,
-                    gatedRules,
-                    currentCompilation);
-
-                SuppressionScanResult? baselineScan = null;
                 var baselinePath = renamedSources.TryGetValue(file, out var originalPath)
                     ? originalPath
                     : file;
-                if (baselineCompilation.Trees.TryGetValue(baselinePath, out var baselineTree))
+                var fileFailures = new SortedSet<string>(StringComparer.Ordinal);
+                foreach (var currentCompilation in currentCompilations)
                 {
-                    baselineScan = Scan(
-                        baselineTree.GetText().ToString(),
-                        baselinePath,
+                    var currentScan = ScanProjectFile(
+                        currentSource,
+                        file,
                         gatedRules,
-                        baselineCompilation.Compilation,
-                        baselineTree,
-                        baselineCompilation.PreprocessorSymbols,
-                        aliases: null);
-                }
-                else
-                {
-                    var snapshotPath = Path.Combine(
+                        currentCompilation);
+                    var baselineCompilation = baselineCompilations.FirstOrDefault(compilation =>
+                        string.Equals(
+                            compilation.TargetFramework ?? string.Empty,
+                            currentCompilation.TargetFramework ?? string.Empty,
+                            StringComparison.OrdinalIgnoreCase));
+                    var baselineScan = ScanBaselineFile(
+                        baselinePath,
                         baselineRoot,
-                        baselinePath.Replace('/', Path.DirectorySeparatorChar));
-                    if (File.Exists(snapshotPath))
+                        gatedRules,
+                        baselineCompilation);
+                    foreach (var failure in Compare(file, baselineScan, currentScan))
                     {
-                        // The file existed at the baseline but was not a compile item. It must not
-                        // contribute suppressions or aliases, so the baseline scan stays empty.
-                        _ = snapshotPath;
+                        fileFailures.Add(failure);
                     }
                 }
 
-                failures.AddRange(Compare(file, baselineScan, currentScan));
+                failures.AddRange(fileFailures);
             }
         }
 
@@ -183,8 +176,13 @@ internal static class SuppressionScanner
         string projectFile,
         AnalysisContext context)
     {
-        var compilation = context.GetCurrentCompilation(projectFile);
-        return FindGlobalAliases(compilation);
+        var aliases = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var compilation in context.GetCurrentCompilations(projectFile))
+        {
+            aliases.UnionWith(FindGlobalAliases(compilation));
+        }
+
+        return [.. aliases];
     }
 
     public static List<string> FindBaselineProjectGlobalAliases(
@@ -193,8 +191,13 @@ internal static class SuppressionScanner
         string projectFile,
         AnalysisContext context)
     {
-        var compilation = context.GetBaselineCompilation(baseRef, projectFile);
-        return FindGlobalAliases(compilation);
+        var aliases = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var compilation in context.GetBaselineCompilations(baseRef, projectFile))
+        {
+            aliases.UnionWith(FindGlobalAliases(compilation));
+        }
+
+        return [.. aliases];
     }
 
     private static SuppressionScanResult ScanProjectFile(
@@ -223,6 +226,42 @@ internal static class SuppressionScanner
             compilation,
             extraTree,
             projectCompilation.PreprocessorSymbols,
+            aliases: null);
+    }
+
+    private static SuppressionScanResult? ScanBaselineFile(
+        string baselinePath,
+        string baselineRoot,
+        IReadOnlyCollection<string> gatedRules,
+        RoslynProjectCompilation? baselineCompilation)
+    {
+        if (baselineCompilation is null) return null;
+        if (baselineCompilation.Trees.TryGetValue(baselinePath, out var baselineTree))
+        {
+            return Scan(
+                baselineTree.GetText().ToString(),
+                baselinePath,
+                gatedRules,
+                baselineCompilation.Compilation,
+                baselineTree,
+                baselineCompilation.PreprocessorSymbols,
+                aliases: null);
+        }
+
+        var snapshotPath = Path.Combine(
+            baselineRoot,
+            baselinePath.Replace('/', Path.DirectorySeparatorChar));
+        if (!File.Exists(snapshotPath)) return null;
+
+        var source = File.ReadAllText(snapshotPath);
+        var compilation = baselineCompilation.AddExtraFile(baselinePath, source, out var extraTree);
+        return Scan(
+            source,
+            baselinePath,
+            gatedRules,
+            compilation,
+            extraTree,
+            baselineCompilation.PreprocessorSymbols,
             aliases: null);
     }
 
@@ -978,7 +1017,8 @@ internal static class SuppressionScanner
             node.Ancestors()
                 .OfType<BaseNamespaceDeclarationSyntax>()
                 .Reverse()
-                .Select(namespaceDeclaration => Compact(namespaceDeclaration.Name.ToString()))
+                .Select(namespaceDeclaration => Compact(string.Concat(
+                    namespaceDeclaration.Name.DescendantTokens().Select(token => token.Text))))
                 .Where(name => name.Length > 0));
 
     private static string GetTypePath(SyntaxNode node) =>

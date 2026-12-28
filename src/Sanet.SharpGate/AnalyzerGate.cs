@@ -176,6 +176,11 @@ internal static class Program
         var excluded = new List<Finding>();
         var failures = new List<Finding>();
 
+        if (!RestoreProjects(repoRoot, projects, deletedFilesByProject, out var restoreError))
+        {
+            return Fail(restoreError);
+        }
+
         using var analysisContext = new AnalysisContext(repoRoot);
 
         List<string> suppressionFailures;
@@ -567,9 +572,13 @@ internal static class Program
         FindSuspiciousRecordMembersInSources(
             IReadOnlyList<string?> sources,
             IReadOnlyList<int>? sourceScopes = null,
-            IReadOnlyCollection<string>? predefinedSymbols = null) =>
+            IReadOnlyCollection<string>? predefinedSymbols = null,
+            IReadOnlyCollection<string>? globalUsings = null) =>
         RecordEqualityAnalyzer.FindSuspiciousRecordMembersInSources(
-            sources, sourceScopes, predefinedSymbols);
+            sources,
+            sourceScopes,
+            predefinedSymbols,
+            globalUsings);
 
     internal static List<(int FileIndex, int Line, string Record, string Member, string Type)>
         FindSuspiciousRecordMembersInChanges(
@@ -579,7 +588,9 @@ internal static class Program
             IReadOnlyList<int> baseTouchedScopes,
             IReadOnlySet<int> analyzedFileIndices,
             IReadOnlyCollection<string>? headPredefinedSymbols = null,
-            IReadOnlyCollection<string>? basePredefinedSymbols = null) =>
+            IReadOnlyCollection<string>? basePredefinedSymbols = null,
+            IReadOnlyCollection<string>? headGlobalUsings = null,
+            IReadOnlyCollection<string>? baseGlobalUsings = null) =>
         RecordEqualityAnalyzer.FindSuspiciousRecordMembersInChanges(
             headSources,
             headScopes,
@@ -587,7 +598,24 @@ internal static class Program
             baseTouchedScopes,
             analyzedFileIndices,
             headPredefinedSymbols,
-            basePredefinedSymbols);
+            basePredefinedSymbols,
+            headGlobalUsings,
+            baseGlobalUsings);
+
+    internal static List<Finding> FindSuspiciousRecordEqualityFindings(
+        string repoRoot,
+        string baseRef,
+        SortedDictionary<string, List<string>> projects,
+        SortedDictionary<string, List<string>> deletedFiles)
+    {
+        using var context = new AnalysisContext(repoRoot);
+        return FindSuspiciousRecordEqualityFindings(
+            repoRoot,
+            baseRef,
+            projects,
+            deletedFiles,
+            context);
+    }
 
     private static List<Finding> FindSuspiciousRecordEqualityFindings(
         string repoRoot,
@@ -607,50 +635,62 @@ internal static class Program
             .ToList();
 
         var results = new List<Finding>();
+        var seen = new HashSet<Finding>();
         foreach (var project in touchedProjects)
         {
             var currentEvaluation = context.EvaluateCurrent(project);
             var baselineEvaluation = context.EvaluateBaseline(baseRef, project);
             var baselineRoot = context.GetBaselineRoot(baseRef);
 
-            var headFiles = new List<string>();
-            var headSources = new List<string?>();
-            foreach (var file in currentEvaluation.CompileItems)
+            foreach (var currentTarget in currentEvaluation.Targets)
             {
-                headFiles.Add(file);
-                var path = Path.Combine(repoRoot, file.Replace('/', Path.DirectorySeparatorChar));
-                headSources.Add(File.Exists(path) ? File.ReadAllText(path) : null);
-            }
+                var baselineTarget = baselineEvaluation.FindTarget(currentTarget.TargetFramework);
+                var headFiles = new List<string>();
+                var headSources = new List<string?>();
+                foreach (var file in currentTarget.CompileItems)
+                {
+                    headFiles.Add(file);
+                    var path = Path.Combine(repoRoot, file.Replace('/', Path.DirectorySeparatorChar));
+                    headSources.Add(File.Exists(path) ? File.ReadAllText(path) : null);
+                }
 
-            var baseSources = new List<string?>();
-            foreach (var file in baselineEvaluation.CompileItems)
-            {
-                var path = Path.Combine(baselineRoot, file.Replace('/', Path.DirectorySeparatorChar));
-                baseSources.Add(File.Exists(path) ? File.ReadAllText(path) : null);
-            }
+                var baseSources = new List<string?>();
+                foreach (var file in baselineTarget?.CompileItems ?? [])
+                {
+                    var path = Path.Combine(baselineRoot, file.Replace('/', Path.DirectorySeparatorChar));
+                    baseSources.Add(File.Exists(path) ? File.ReadAllText(path) : null);
+                }
 
-            var analyzedIndices = headFiles
-                .Select((file, index) => (File: file, Index: index))
-                .Where(item => analyzedFiles.Contains(item.File))
-                .Select(item => item.Index)
-                .ToHashSet();
+                var analyzedIndices = headFiles
+                    .Select((file, index) => (File: file, Index: index))
+                    .Where(item => analyzedFiles.Contains(item.File))
+                    .Select(item => item.Index)
+                    .ToHashSet();
 
-            var findings = RecordEqualityAnalyzer.FindSuspiciousRecordMembersInChanges(
-                headSources,
-                Enumerable.Repeat(0, headSources.Count).ToList(),
-                baseSources,
-                Enumerable.Repeat(0, baseSources.Count).ToList(),
-                analyzedIndices,
-                currentEvaluation.DefineConstants,
-                baselineEvaluation.DefineConstants);
-            foreach (var finding in findings)
-            {
-                results.Add(
-                    new Finding(
+                var findings = RecordEqualityAnalyzer.FindSuspiciousRecordMembersInChanges(
+                    headSources,
+                    Enumerable.Repeat(0, headSources.Count).ToList(),
+                    baseSources,
+                    Enumerable.Repeat(0, baseSources.Count).ToList(),
+                    analyzedIndices,
+                    currentTarget.DefineConstants,
+                    baselineTarget?.DefineConstants ?? new HashSet<string>(StringComparer.Ordinal),
+                    RoslynProjectCompilation.GlobalUsingsLines(currentTarget),
+                    baselineTarget is null
+                        ? null
+                        : RoslynProjectCompilation.GlobalUsingsLines(baselineTarget));
+                foreach (var finding in findings)
+                {
+                    var result = new Finding(
                         headFiles[finding.FileIndex],
                         finding.Line,
                         SuspiciousRecordEqualityRule,
-                        SuspiciousRecordEqualityMessage(finding.Record, finding.Member, finding.Type)));
+                        SuspiciousRecordEqualityMessage(finding.Record, finding.Member, finding.Type));
+                    if (seen.Add(result))
+                    {
+                        results.Add(result);
+                    }
+                }
             }
         }
 
@@ -1067,6 +1107,35 @@ internal static class Program
             Fail($"could not create a temporary directory: {exception.Message}");
             return null;
         }
+    }
+
+    private static bool RestoreProjects(
+        string repoRoot,
+        SortedDictionary<string, List<string>> projects,
+        SortedDictionary<string, List<string>> deletedFilesByProject,
+        out string error)
+    {
+        error = string.Empty;
+        var projectFiles = projects.Keys
+            .Concat(deletedFilesByProject.Keys)
+            .Distinct(StringComparer.Ordinal)
+            .Where(project => File.Exists(Path.Combine(repoRoot, project)))
+            .Order(StringComparer.Ordinal);
+        foreach (var project in projectFiles)
+        {
+            var result = Run(
+                "dotnet",
+                ["restore", project, "--verbosity", "quiet"],
+                repoRoot);
+            if (result.ExitCode != 0)
+            {
+                Console.Error.WriteLine($"{result.StandardOutput}{result.StandardError}");
+                error = $"restore failed for {project}";
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool AnalyzeProject(

@@ -1,26 +1,49 @@
 using System.Diagnostics;
-using System.IO.Compression;
 using System.Text.Json;
 using System.Xml.Linq;
 
 namespace Sanet.SharpGate;
 
-internal sealed class ProjectEvaluation(
+internal sealed class ProjectEvaluation(IReadOnlyList<ProjectTargetEvaluation> targets)
+{
+    public static ProjectEvaluation Empty { get; } = new(
+        [new ProjectTargetEvaluation(null, [], new HashSet<string>(StringComparer.Ordinal), false, [])]);
+
+    public IReadOnlyList<ProjectTargetEvaluation> Targets { get; } = targets;
+
+    public ProjectTargetEvaluation? FindTarget(string? targetFramework) =>
+        Targets.FirstOrDefault(target => string.Equals(
+            target.TargetFramework ?? string.Empty,
+            targetFramework ?? string.Empty,
+            StringComparison.OrdinalIgnoreCase));
+}
+
+internal sealed record ProjectUsing(string Name, string? Alias, bool Static);
+
+internal sealed class ProjectTargetEvaluation(
+    string? targetFramework,
     IReadOnlyList<string> compileItems,
     IReadOnlySet<string> defineConstants,
-    bool implicitUsings)
+    bool implicitUsings,
+    IReadOnlyList<ProjectUsing> usings)
 {
+    public string? TargetFramework { get; } = targetFramework;
+
     public IReadOnlyList<string> CompileItems { get; } = compileItems;
 
     public IReadOnlySet<string> DefineConstants { get; } = defineConstants;
 
     public bool ImplicitUsings { get; } = implicitUsings;
+
+    public IReadOnlyList<ProjectUsing> Usings { get; } = usings;
 }
 
 internal sealed class ProjectEvaluationException(string message) : Exception(message);
 
 internal static class MsBuildProjectEvaluator
 {
+    private const string ImplicitSymbolsTarget = "AddImplicitDefineConstants";
+
     private static readonly string[] Properties =
     [
         "DefineConstants",
@@ -36,46 +59,80 @@ internal static class MsBuildProjectEvaluator
         if (!File.Exists(projectPath))
         {
             return new ProjectEvaluation(
-                EnumerateLegacySources(rootDirectory, Path.GetDirectoryName(projectPath) ?? rootDirectory),
-                new HashSet<string>(StringComparer.Ordinal),
-                false);
+                [new ProjectTargetEvaluation(
+                    null,
+                    EnumerateLegacySources(rootDirectory, Path.GetDirectoryName(projectPath) ?? rootDirectory),
+                    new HashSet<string>(StringComparer.Ordinal),
+                    false,
+                    [])]);
         }
 
-        var evaluation = EvaluateWithMsBuild(rootDirectory, projectPath, projectFile, targetFramework: null);
-        if (evaluation.CompileItems.Count == 0 && !UsesSdkOrExplicitCompileItems(projectPath))
+        var design = EvaluateWithMsBuild(
+            rootDirectory,
+            projectPath,
+            projectFile,
+            targetFramework: null,
+            runSymbolTargets: false);
+        var targetFrameworks = string.IsNullOrEmpty(design.Target.TargetFramework)
+            ? SplitTargetFrameworks(design.TargetFrameworks)
+            : [design.Target.TargetFramework];
+        if (targetFrameworks.Count == 0)
         {
-            return new ProjectEvaluation(
-                EnumerateLegacySources(
-                    rootDirectory,
-                    Path.GetDirectoryName(projectPath) ?? rootDirectory),
-                evaluation.DefineConstants,
-                evaluation.ImplicitUsings);
+            return new ProjectEvaluation([ApplyLegacyFallback(rootDirectory, projectPath, design.Target)]);
         }
 
-        return evaluation;
+        var targets = new List<ProjectTargetEvaluation>();
+        foreach (var targetFramework in targetFrameworks)
+        {
+            var evaluation = EvaluateWithMsBuild(
+                rootDirectory,
+                projectPath,
+                projectFile,
+                targetFramework,
+                runSymbolTargets: true);
+            targets.Add(ApplyLegacyFallback(rootDirectory, projectPath, evaluation.Target));
+        }
+
+        return new ProjectEvaluation(targets);
     }
 
-    private static ProjectEvaluation EvaluateWithMsBuild(
+    private static EvaluationResult EvaluateWithMsBuild(
         string rootDirectory,
         string projectPath,
         string projectFile,
-        string? targetFramework)
+        string? targetFramework,
+        bool runSymbolTargets)
     {
         var arguments = new List<string>
         {
             "msbuild",
             projectPath,
             "-nologo",
-            "-verbosity:quiet",
-            $"-getProperty:{string.Join(',', Properties)}",
-            "-getItem:Compile"
+            "-verbosity:quiet"
         };
+        if (runSymbolTargets)
+        {
+            arguments.Add($"-target:{ImplicitSymbolsTarget}");
+        }
+
+        arguments.Add($"-getProperty:{string.Join(',', Properties)}");
+        arguments.Add("-getItem:Compile,Using");
         if (!string.IsNullOrEmpty(targetFramework))
         {
             arguments.Add($"-p:TargetFramework={targetFramework}");
         }
 
         var result = Run("dotnet", arguments, rootDirectory);
+        if (result.ExitCode != 0 && runSymbolTargets && IsMissingSymbolTarget(result))
+        {
+            return EvaluateWithMsBuild(
+                rootDirectory,
+                projectPath,
+                projectFile,
+                targetFramework,
+                runSymbolTargets: false);
+        }
+
         if (result.ExitCode != 0)
         {
             var details = (result.StandardOutput + result.StandardError).Trim();
@@ -102,61 +159,151 @@ internal static class MsBuildProjectEvaluator
                 : default;
             var currentTargetFramework = ReadProperty(properties, "TargetFramework");
             var targetFrameworks = ReadProperty(properties, "TargetFrameworks");
-            if (string.IsNullOrEmpty(currentTargetFramework)
-                && !string.IsNullOrEmpty(targetFrameworks))
-            {
-                var firstTargetFramework = targetFrameworks
-                    .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                    .FirstOrDefault();
-                if (!string.IsNullOrEmpty(firstTargetFramework)
-                    && !string.Equals(firstTargetFramework, targetFramework, StringComparison.Ordinal))
-                {
-                    return EvaluateWithMsBuild(
-                        rootDirectory,
-                        projectPath,
-                        projectFile,
-                        firstTargetFramework);
-                }
-            }
-
-            var compileItems = new SortedSet<string>(StringComparer.Ordinal);
-            if (root.TryGetProperty("Items", out var items)
-                && items.TryGetProperty("Compile", out var compile)
-                && compile.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var item in compile.EnumerateArray())
-                {
-                    var fullPath = item.TryGetProperty("FullPath", out var fullPathElement)
-                        ? fullPathElement.GetString()
-                        : item.TryGetProperty("Identity", out var identityElement)
-                            ? identityElement.GetString()
-                            : null;
-                    if (string.IsNullOrWhiteSpace(fullPath)) continue;
-
-                    var resolved = Path.GetFullPath(
-                        Path.IsPathRooted(fullPath)
-                            ? fullPath
-                            : Path.Combine(Path.GetDirectoryName(projectPath) ?? rootDirectory, fullPath));
-                    var relative = Program.NormalizePath(Path.GetRelativePath(rootDirectory, resolved));
-                    if (relative.StartsWith("..", StringComparison.Ordinal)) continue;
-                    compileItems.Add(relative);
-                }
-            }
-
-            var defineConstants = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var symbol in ReadProperty(properties, "DefineConstants")
-                         .Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                if (IsIdentifier(symbol)) defineConstants.Add(symbol);
-            }
-
-            var implicitUsings = ReadProperty(properties, "ImplicitUsings")
-                .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Any(value => string.Equals(value, "enable", StringComparison.OrdinalIgnoreCase)
-                              || string.Equals(value, "true", StringComparison.OrdinalIgnoreCase));
-
-            return new ProjectEvaluation([.. compileItems], defineConstants, implicitUsings);
+            var compileItems = ReadCompileItems(root, rootDirectory, projectPath);
+            var defineConstants = ReadDefineConstants(properties);
+            var implicitUsings = ReadImplicitUsings(properties);
+            var usings = ReadUsings(root);
+            var target = new ProjectTargetEvaluation(
+                string.IsNullOrEmpty(currentTargetFramework) ? targetFramework : currentTargetFramework,
+                compileItems,
+                defineConstants,
+                implicitUsings,
+                usings);
+            return new EvaluationResult(target, targetFrameworks);
         }
+    }
+
+    private static List<string> ReadCompileItems(
+        JsonElement root,
+        string rootDirectory,
+        string projectPath)
+    {
+        var compileItems = new SortedSet<string>(StringComparer.Ordinal);
+        if (!root.TryGetProperty("Items", out var items)
+            || !items.TryGetProperty("Compile", out var compile)
+            || compile.ValueKind != JsonValueKind.Array)
+        {
+            return [.. compileItems];
+        }
+
+        foreach (var item in compile.EnumerateArray())
+        {
+            var fullPath = item.TryGetProperty("FullPath", out var fullPathElement)
+                ? fullPathElement.GetString()
+                : item.TryGetProperty("Identity", out var identityElement)
+                    ? identityElement.GetString()
+                    : null;
+            if (string.IsNullOrWhiteSpace(fullPath)) continue;
+
+            var resolved = Path.GetFullPath(
+                Path.IsPathRooted(fullPath)
+                    ? fullPath
+                    : Path.Combine(Path.GetDirectoryName(projectPath) ?? rootDirectory, fullPath));
+            var relative = Program.NormalizePath(Path.GetRelativePath(rootDirectory, resolved));
+            if (relative.StartsWith("..", StringComparison.Ordinal)) continue;
+            compileItems.Add(relative);
+        }
+
+        return [.. compileItems];
+    }
+
+    private static HashSet<string> ReadDefineConstants(JsonElement properties)
+    {
+        var defineConstants = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var symbol in ReadProperty(properties, "DefineConstants")
+                     .Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (IsIdentifier(symbol)) defineConstants.Add(symbol);
+        }
+
+        return defineConstants;
+    }
+
+    private static bool ReadImplicitUsings(JsonElement properties) =>
+        ReadProperty(properties, "ImplicitUsings")
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Any(value => string.Equals(value, "enable", StringComparison.OrdinalIgnoreCase)
+                          || string.Equals(value, "true", StringComparison.OrdinalIgnoreCase));
+
+    private static List<ProjectUsing> ReadUsings(JsonElement root)
+    {
+        var usings = new List<ProjectUsing>();
+        if (!root.TryGetProperty("Items", out var items)
+            || !items.TryGetProperty("Using", out var usingItems)
+            || usingItems.ValueKind != JsonValueKind.Array)
+        {
+            return usings;
+        }
+
+        var seen = new HashSet<ProjectUsing>();
+        foreach (var item in usingItems.EnumerateArray())
+        {
+            var name = item.TryGetProperty("Identity", out var identity)
+                ? identity.GetString()
+                : null;
+            if (string.IsNullOrWhiteSpace(name)) continue;
+
+            var alias = ReadMetadata(item, "Alias");
+            var isStatic = string.Equals(ReadMetadata(item, "Static"), "true", StringComparison.OrdinalIgnoreCase);
+            var usingItem = new ProjectUsing(
+                name.Trim(),
+                string.IsNullOrWhiteSpace(alias) ? null : alias.Trim(),
+                isStatic);
+            if (seen.Add(usingItem)) usings.Add(usingItem);
+        }
+
+        return usings;
+    }
+
+    private static string ReadMetadata(JsonElement item, string name)
+    {
+        if (item.ValueKind != JsonValueKind.Object) return string.Empty;
+        if (item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String)
+        {
+            return value.GetString() ?? string.Empty;
+        }
+
+        foreach (var property in item.EnumerateObject())
+        {
+            if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase)
+                && property.Value.ValueKind == JsonValueKind.String)
+            {
+                return property.Value.GetString() ?? string.Empty;
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private static List<string> SplitTargetFrameworks(string targetFrameworks) =>
+        targetFrameworks
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+    private static bool IsMissingSymbolTarget(ProcessResult result)
+    {
+        var details = result.StandardOutput + result.StandardError;
+        return details.Contains("MSB4057", StringComparison.Ordinal)
+               && details.Contains(ImplicitSymbolsTarget, StringComparison.Ordinal);
+    }
+
+    private static ProjectTargetEvaluation ApplyLegacyFallback(
+        string rootDirectory,
+        string projectPath,
+        ProjectTargetEvaluation evaluation)
+    {
+        if (evaluation.CompileItems.Count == 0 && !UsesSdkOrExplicitCompileItems(projectPath))
+        {
+            return new ProjectTargetEvaluation(
+                evaluation.TargetFramework,
+                EnumerateLegacySources(rootDirectory, Path.GetDirectoryName(projectPath) ?? rootDirectory),
+                evaluation.DefineConstants,
+                evaluation.ImplicitUsings,
+                evaluation.Usings);
+        }
+
+        return evaluation;
     }
 
     private static string FindJsonPayload(string output)
@@ -257,17 +404,19 @@ internal static class MsBuildProjectEvaluator
             stderrTask.GetAwaiter().GetResult());
     }
 
+    private sealed record EvaluationResult(ProjectTargetEvaluation Target, string TargetFrameworks);
+
     private sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError);
 }
 
 internal sealed class BaselineSnapshot : IDisposable
 {
-    private readonly string _zipPath;
+    private readonly string _indexPath;
 
-    private BaselineSnapshot(string root, string zipPath)
+    private BaselineSnapshot(string root, string indexPath)
     {
         Root = root;
-        _zipPath = zipPath;
+        _indexPath = indexPath;
     }
 
     public string Root { get; }
@@ -276,27 +425,37 @@ internal sealed class BaselineSnapshot : IDisposable
     {
         var identifier = Guid.NewGuid().ToString("N");
         var root = Path.Combine(Path.GetTempPath(), $"sharpgate-baseline-{identifier}");
-        var zipPath = Path.Combine(Path.GetTempPath(), $"sharpgate-baseline-{identifier}.zip");
+        var indexPath = Path.Combine(Path.GetTempPath(), $"sharpgate-baseline-{identifier}.index");
         try
         {
             Directory.CreateDirectory(root);
-            var result = RunGit(
-                repoRoot,
-                ["archive", "--format=zip", "--output", zipPath, baseRef]);
-            if (result.ExitCode != 0)
+            var environment = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = indexPath };
+            var readTree = RunGit(repoRoot, ["read-tree", baseRef], environment);
+            if (readTree.ExitCode != 0)
             {
-                var details = (result.StandardError + result.StandardOutput).Trim();
+                var details = (readTree.StandardError + readTree.StandardOutput).Trim();
+                throw new ProjectEvaluationException(
+                    $"could not read baseline revision '{baseRef}': {details}");
+            }
+
+            var prefix = Path.GetFullPath(root).Replace('\\', '/').TrimEnd('/') + "/";
+            var checkout = RunGit(
+                repoRoot,
+                ["checkout-index", "--all", "--force", $"--prefix={prefix}"],
+                environment);
+            if (checkout.ExitCode != 0)
+            {
+                var details = (checkout.StandardError + checkout.StandardOutput).Trim();
                 throw new ProjectEvaluationException(
                     $"could not export baseline revision '{baseRef}': {details}");
             }
 
-            ZipFile.ExtractToDirectory(zipPath, root);
-            return new BaselineSnapshot(root, zipPath);
+            return new BaselineSnapshot(root, indexPath);
         }
         catch
         {
             TryDelete(root);
-            TryDeleteFile(zipPath);
+            TryDeleteFile(indexPath);
             throw;
         }
     }
@@ -304,10 +463,13 @@ internal sealed class BaselineSnapshot : IDisposable
     public void Dispose()
     {
         TryDelete(Root);
-        TryDeleteFile(_zipPath);
+        TryDeleteFile(_indexPath);
     }
 
-    private static ProcessResult RunGit(string repoRoot, IReadOnlyList<string> arguments)
+    private static ProcessResult RunGit(
+        string repoRoot,
+        IReadOnlyList<string> arguments,
+        IReadOnlyDictionary<string, string?>? environment = null)
     {
         var startInfo = new ProcessStartInfo("git")
         {
@@ -319,6 +481,18 @@ internal sealed class BaselineSnapshot : IDisposable
         foreach (var argument in arguments)
         {
             startInfo.ArgumentList.Add(argument);
+        }
+
+        foreach (var (name, value) in environment ?? new Dictionary<string, string?>())
+        {
+            if (value is null)
+            {
+                startInfo.Environment.Remove(name);
+            }
+            else
+            {
+                startInfo.Environment[name] = value;
+            }
         }
 
         using var process = new Process { StartInfo = startInfo };
@@ -352,7 +526,7 @@ internal sealed class BaselineSnapshot : IDisposable
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            Console.Error.WriteLine($"WARNING: could not remove baseline archive {path}: {exception.Message}");
+            Console.Error.WriteLine($"WARNING: could not remove baseline file {path}: {exception.Message}");
         }
     }
 
@@ -364,8 +538,9 @@ internal sealed class AnalysisContext : IDisposable
     private readonly Dictionary<string, ProjectEvaluation> _currentEvaluations = new(StringComparer.Ordinal);
     private readonly Dictionary<(string BaseRef, string Project), ProjectEvaluation> _baselineEvaluations = new();
     private readonly Dictionary<string, BaselineSnapshot> _snapshots = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, RoslynProjectCompilation> _currentCompilations = new(StringComparer.Ordinal);
-    private readonly Dictionary<(string BaseRef, string Project), RoslynProjectCompilation> _baselineCompilations = new();
+    private readonly Dictionary<string, IReadOnlyList<RoslynProjectCompilation>> _currentCompilations = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string BaseRef, string Project), IReadOnlyList<RoslynProjectCompilation>> _baselineCompilations = new();
+    private readonly Dictionary<string, Dictionary<string, string>> _renamedProjects = new(StringComparer.Ordinal);
 
     public AnalysisContext(string repoRoot)
     {
@@ -392,15 +567,10 @@ internal sealed class AnalysisContext : IDisposable
         if (!_baselineEvaluations.TryGetValue(key, out var evaluation))
         {
             var snapshot = GetSnapshot(baseRef);
-            var projectPath = Path.Combine(
-                snapshot.Root,
-                key.Item2.Replace('/', Path.DirectorySeparatorChar));
-            evaluation = File.Exists(projectPath)
-                ? MsBuildProjectEvaluator.Evaluate(snapshot.Root, key.Item2)
-                : new ProjectEvaluation(
-                    [],
-                    new HashSet<string>(StringComparer.Ordinal),
-                    false);
+            var baselineProject = ResolveBaselineProject(baseRef, snapshot, key.Item2);
+            evaluation = baselineProject is null
+                ? ProjectEvaluation.Empty
+                : MsBuildProjectEvaluator.Evaluate(snapshot.Root, baselineProject);
             _baselineEvaluations[key] = evaluation;
         }
 
@@ -409,30 +579,33 @@ internal sealed class AnalysisContext : IDisposable
 
     public string GetBaselineRoot(string baseRef) => GetSnapshot(baseRef).Root;
 
-    public RoslynProjectCompilation GetCurrentCompilation(string project)
+    public IReadOnlyList<RoslynProjectCompilation> GetCurrentCompilations(string project)
     {
         var key = Program.NormalizePath(project);
-        if (!_currentCompilations.TryGetValue(key, out var compilation))
+        if (!_currentCompilations.TryGetValue(key, out var compilations))
         {
-            compilation = RoslynProjectCompilation.Create(RepoRoot, EvaluateCurrent(key));
-            _currentCompilations[key] = compilation;
+            compilations = EvaluateCurrent(key).Targets
+                .Select(target => RoslynProjectCompilation.Create(RepoRoot, target))
+                .ToList();
+            _currentCompilations[key] = compilations;
         }
 
-        return compilation;
+        return compilations;
     }
 
-    public RoslynProjectCompilation GetBaselineCompilation(string baseRef, string project)
+    public IReadOnlyList<RoslynProjectCompilation> GetBaselineCompilations(string baseRef, string project)
     {
         var key = (baseRef, Program.NormalizePath(project));
-        if (!_baselineCompilations.TryGetValue(key, out var compilation))
+        if (!_baselineCompilations.TryGetValue(key, out var compilations))
         {
-            compilation = RoslynProjectCompilation.Create(
-                GetBaselineRoot(baseRef),
-                EvaluateBaseline(baseRef, key.Item2));
-            _baselineCompilations[key] = compilation;
+            var baselineRoot = GetBaselineRoot(baseRef);
+            compilations = EvaluateBaseline(baseRef, key.Item2).Targets
+                .Select(target => RoslynProjectCompilation.Create(baselineRoot, target))
+                .ToList();
+            _baselineCompilations[key] = compilations;
         }
 
-        return compilation;
+        return compilations;
     }
 
     public void Dispose()
@@ -454,5 +627,28 @@ internal sealed class AnalysisContext : IDisposable
         }
 
         return snapshot;
+    }
+
+    private string? ResolveBaselineProject(
+        string baseRef,
+        BaselineSnapshot snapshot,
+        string project)
+    {
+        if (!_renamedProjects.TryGetValue(baseRef, out var renames))
+        {
+            renames = Program.RenamedFileSources(RepoRoot, baseRef, "*.csproj")
+                ?? new Dictionary<string, string>(StringComparer.Ordinal);
+            _renamedProjects[baseRef] = renames;
+        }
+
+        if (renames.TryGetValue(project, out var originalPath)
+            && File.Exists(Path.Combine(snapshot.Root, originalPath.Replace('/', Path.DirectorySeparatorChar))))
+        {
+            return originalPath;
+        }
+
+        return File.Exists(Path.Combine(snapshot.Root, project.Replace('/', Path.DirectorySeparatorChar)))
+            ? project
+            : null;
     }
 }
