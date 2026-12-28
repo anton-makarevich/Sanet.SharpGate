@@ -628,4 +628,43 @@ public class SuspiciousRecordEqualityTests
         Program.FindSuspiciousRecordMembersInSources([memberSource, equalitySource])
             .ShouldBeEmpty();
     }
+
+    [Theory]
+    [InlineData("Boolean", "Example")]
+    [InlineData("System.Boolean", "global::Example")]
+    public void ExemptsRecordsWithSpelledOutBooleanCustomEquality(string returnType, string parameterType)
+    {
+        var source = $$"""
+            public record Example
+            {
+                public List<int> Items { get; init; } = [];
+                public virtual {{returnType}} Equals({{parameterType}} other) => true;
+            }
+
+            public record Plain
+            {
+                public List<int> Items { get; init; } = [];
+            }
+            """;
+
+        var findings = Program.FindSuspiciousRecordMembers(source);
+
+        findings.ShouldHaveSingleItem().Record.ShouldBe("Plain");
+    }
+
+    [Fact]
+    public void DoesNotExemptRecordForEqualsOverloadWithArrayParameter()
+    {
+        const string source = """
+            public record Example
+            {
+                public List<int> Items { get; init; } = [];
+                public bool Equals(Example[] other) => false;
+            }
+            """;
+
+        var findings = Program.FindSuspiciousRecordMembers(source);
+
+        findings.ShouldHaveSingleItem().Member.ShouldBe("Items");
+    }
 }

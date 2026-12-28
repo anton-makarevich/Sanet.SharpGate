@@ -791,4 +791,72 @@ public class MsBuildProjectEvaluationTests
             rules,
             new Dictionary<string, string>(StringComparer.Ordinal));
     }
+
+    [Fact]
+    public void Restore_WhenRestoreFails_ThrowsProjectEvaluationException()
+    {
+        using var workspace = new TempDirectory();
+
+        var exception = Should.Throw<ProjectEvaluationException>(
+            () => MsBuildProjectEvaluator.Restore(workspace.Root, "missing/App.csproj"));
+
+        exception.Message.ShouldContain("MSBuild restore failed for 'missing/App.csproj'");
+    }
+
+    [Fact]
+    public void BaselineSnapshotCreate_WithUnknownBaseRef_ThrowsAndCleansTemporaryFiles()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile("src/App/App.csproj", "<Project />");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        var tempPath = Path.GetTempPath();
+        var baselineDirsBefore = Directory.GetDirectories(tempPath, "sharpgate-baseline-*")
+            .ToHashSet(StringComparer.Ordinal);
+        var indexFilesBefore = Directory.GetFiles(tempPath, "sharpgate-baseline-*.index")
+            .ToHashSet(StringComparer.Ordinal);
+
+        var exception = Should.Throw<ProjectEvaluationException>(
+            () => BaselineSnapshot.Create(workspace.Root, "missing-base-ref"));
+
+        exception.Message.ShouldContain("could not read baseline revision 'missing-base-ref'");
+        Directory.GetDirectories(tempPath, "sharpgate-baseline-*")
+            .ShouldBe(baselineDirsBefore, ignoreOrder: true);
+        Directory.GetFiles(tempPath, "sharpgate-baseline-*.index")
+            .ShouldBe(indexFilesBefore, ignoreOrder: true);
+    }
+
+    [Fact]
+    public void EvaluateBaseline_WhenProjectIsAbsentFromBaseline_ReturnsEmptyEvaluation()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile("src/App/App.csproj", "<Project />");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+        workspace.WriteFile("src/New/New.csproj", "<Project />");
+
+        using var context = new AnalysisContext(workspace.Root);
+        var evaluation = context.EvaluateBaseline("HEAD", "src/New/New.csproj");
+
+        evaluation.TargetFramework.ShouldBeNull();
+        evaluation.CompileItems.ShouldBeEmpty();
+        evaluation.DefineConstants.ShouldBeEmpty();
+        evaluation.ImplicitUsings.ShouldBeFalse();
+        evaluation.Usings.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("<ItemGroup><Compile Include=\"Disabled.cs\" Condition=\"'$(IncludeDisabled)' == 'true'\" /></ItemGroup>")]
+    [InlineData("<Import Project=\"disabled.targets\" Condition=\"'$(IncludeDisabled)' == 'true'\" />")]
+    public void Evaluate_LegacyProjectWithConditionalItems_DoesNotEnumerateLegacySources(string projectBody)
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile("Legacy.csproj", $"<Project>{projectBody}</Project>");
+        workspace.WriteFile("Legacy.cs", "public class Legacy;");
+
+        var evaluation = MsBuildProjectEvaluator.Evaluate(workspace.Root, "Legacy.csproj");
+
+        evaluation.CompileItems.ShouldBeEmpty();
+    }
 }

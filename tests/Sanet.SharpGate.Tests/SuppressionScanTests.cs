@@ -2023,4 +2023,140 @@ public class SuppressionScanTests
 
         FindSuppressionsIn("Example.cs", baseline, current).ShouldBeEmpty();
     }
+
+    [Fact]
+    public void MaskComments_KeepsLiteralContentsAndMasksComments()
+    {
+        const string source = """
+            var verbatim = @"a""b/*keep*/";
+            var escaped = "quote\" // keep";
+            var quote = '\'';
+            // hide line comment
+            /* hide block comment */
+            var after = 123;
+            """;
+
+        var masked = Program.MaskComments(source);
+
+        masked.Length.ShouldBe(source.Length);
+        masked.ShouldContain("@\"a\"\"b/*keep*/\"");
+        masked.ShouldContain("\"quote\\\" // keep\"");
+        masked.ShouldContain("""'\''""");
+        masked.ShouldNotContain("hide line comment");
+        masked.ShouldNotContain("hide block comment");
+        masked.ShouldContain("var after = 123;");
+    }
+
+    [Fact]
+    public void MaskLiteralsAndComments_CharacterLiteralsAreMasked()
+    {
+        const string source = "var letter = 'x'; var quote = '\\''; var after = 123;";
+
+        var masked = Program.MaskLiteralsAndComments(source);
+
+        masked.Length.ShouldBe(source.Length);
+        masked.ShouldNotContain("x");
+        masked.ShouldContain("var after = 123;");
+    }
+
+    [Theory]
+    [InlineData("var value = $")]
+    [InlineData("var value = $@")]
+    [InlineData("var value = $$$")]
+    public void MaskLiteralsAndComments_DollarWithoutQuote_IsNotTreatedAsLiteralStart(string source)
+    {
+        Program.MaskLiteralsAndComments(source).ShouldBe(source);
+    }
+
+    [Fact]
+    public void MaskLiteralsAndComments_InterpolationWithIndexerAndNestedBraces_MasksWholeHole()
+    {
+        const string source = """
+            var text = $"{items[flag ? new[] { 11 } : new[] { 22 }].Length}";
+            var after = 123;
+            """;
+
+        var masked = Program.MaskLiteralsAndComments(source);
+
+        masked.ShouldNotContain("11");
+        masked.ShouldNotContain("22");
+        masked.ShouldContain("var after = 123;");
+    }
+
+    [Fact]
+    public void MaskLiteralsAndComments_InterpolationWithLineComment_MasksCommentAndPreservesLines()
+    {
+        const string source = "var text = $@\"{(value // hidden comment\n) + 1}\";\nvar after = 123;\n";
+
+        var masked = Program.MaskLiteralsAndComments(source);
+
+        masked.Length.ShouldBe(source.Length);
+        masked.Count(character => character == '\n').ShouldBe(source.Count(character => character == '\n'));
+        masked.ShouldNotContain("hidden comment");
+        masked.ShouldContain("var after = 123;");
+    }
+
+    [Fact]
+    public void SuppressionScopes_PragmaOutsideAnyDeclaration_UsesNoDeclarationScope()
+    {
+        const string current = """
+            public class Example
+            {
+            }
+
+            #pragma warning disable CA1506
+            """;
+
+        var failures = FindSuppressionsIn("Example.cs", null, current);
+
+        failures.ShouldHaveSingleItem()
+            .ShouldStartWith("Example.cs: adds a new CA1506 suppression covering <none>.");
+    }
+
+    [Fact]
+    public void SuppressionScopes_NamedAttributeArguments_ResolveCheckIdCategoryAndScope()
+    {
+        const string source = """
+            [System.Diagnostics.CodeAnalysis.SuppressMessage(category: "Design", checkId: "CA1506", Justification = "tracked", Scope = "type")]
+            public class Example
+            {
+            }
+            """;
+
+        var scopes = Suppressions(source);
+
+        scopes.ShouldContainKey(("CA1506", "type:Example scope:type"));
+    }
+
+    [Theory]
+    [InlineData("public Example(int value) { }", "member:Example.Example(intvalue)")]
+    [InlineData("~Example() { }", "member:Example.~Example")]
+    [InlineData(
+        "public static Example operator +(Example left, Example right) => left;",
+        "member:Example.operator+(Exampleleft,Exampleright)")]
+    [InlineData(
+        "public static explicit operator int(Example value) => 0;",
+        "member:Example.operatorint(Examplevalue)")]
+    [InlineData(
+        "public event EventHandler Changed { add { } remove { } }",
+        "member:Example.Changed")]
+    [InlineData(
+        "public int this[int index] { get => 0; set { } }",
+        "member:Example.this[intindex]")]
+    public void SuppressionScopes_AttributeOnMemberKind_AttributesToMemberDeclaration(
+        string memberDeclaration,
+        string expectedScope)
+    {
+        var source = $$"""
+            public class Example
+            {
+                [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1506")]
+                {{memberDeclaration}}
+            }
+            """;
+
+        var scopes = Suppressions(source);
+
+        scopes.ShouldContainKey(("CA1506", expectedScope));
+    }
 }
