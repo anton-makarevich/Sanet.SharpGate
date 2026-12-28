@@ -147,14 +147,16 @@ exclusions. Suppression detection and argument evaluation use Roslyn syntax/sema
 syntax/symbol model. Files excluded from compilation do not contribute global aliases in either the
 current or baseline scan.
 
-The CLI restores touched projects before evaluation so restored props/targets are visible to every
+The CLI restores touched projects with surviving changed files before evaluation and restores each
+baseline project inside its temporary checkout, so restored props/targets are visible to every
 check; MSBuild evaluation itself does not build. Roslyn references are taken from the host runtime
 assemblies rather than a full `ResolveReferences` design-time build. This keeps the tool package
 self-contained at the cost of spawning `dotnet msbuild` per target framework of a touched project
 and baseline snapshot; results are cached for the duration of a run. `dotnet` (with the consuming
-repository's SDK) must be on `PATH`, as it already is for `dotnet format`. Baseline evaluation runs
-the baseline revision's MSBuild project files under the runner's identity, so treat the selected
-base revision as trusted build input or isolate the gate from credentials and unrelated assets.
+repository's SDK) must be on `PATH`, as it already is for `dotnet format`. Baseline evaluation
+restores and runs the baseline revision's MSBuild project files under the runner's identity, so
+treat the selected base revision as trusted build input or isolate the gate from credentials and
+unrelated assets.
 
 `AG0001` reports record members (primary constructor parameters, properties, and fields) whose
 type is an array or a known collection type with reference-based equality. Records that declare

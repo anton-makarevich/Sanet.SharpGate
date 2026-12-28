@@ -176,7 +176,7 @@ internal static class Program
         var excluded = new List<Finding>();
         var failures = new List<Finding>();
 
-        if (!RestoreProjects(repoRoot, projects, deletedFilesByProject, out var restoreError))
+        if (!RestoreProjects(repoRoot, projects, out var restoreError))
         {
             return Fail(restoreError);
         }
@@ -499,7 +499,14 @@ internal static class Program
 
             var oldPath = NormalizePath(tokens[index + 1]);
             var newPath = NormalizePath(tokens[index + 2]);
-            mapping[newPath] = oldPath;
+            var sourcePath = oldPath;
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            while (mapping.TryGetValue(sourcePath, out var previous) && visited.Add(sourcePath))
+            {
+                sourcePath = previous;
+            }
+
+            mapping[newPath] = sourcePath;
         }
     }
 
@@ -641,22 +648,33 @@ internal static class Program
             var currentEvaluation = context.EvaluateCurrent(project);
             var baselineEvaluation = context.EvaluateBaseline(baseRef, project);
             var baselineRoot = context.GetBaselineRoot(baseRef);
+            IReadOnlyList<string> changedProjectFiles = projects.TryGetValue(project, out var projectFiles)
+                ? projectFiles.Select(NormalizePath).ToList()
+                : [];
 
             foreach (var currentTarget in currentEvaluation.Targets)
             {
-                var baselineTarget = baselineEvaluation.FindTarget(currentTarget.TargetFramework);
+                var baselineTarget = ProjectEvaluation.MatchBaselineTarget(
+                    currentEvaluation,
+                    baselineEvaluation,
+                    currentTarget);
                 var headFiles = new List<string>();
                 var headSources = new List<string?>();
-                foreach (var file in currentTarget.CompileItems)
+                var headCandidates = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var file in currentTarget.CompileItems.Concat(changedProjectFiles))
                 {
+                    if (!headCandidates.Add(file)) continue;
                     headFiles.Add(file);
                     var path = Path.Combine(repoRoot, file.Replace('/', Path.DirectorySeparatorChar));
                     headSources.Add(File.Exists(path) ? File.ReadAllText(path) : null);
                 }
 
                 var baseSources = new List<string?>();
-                foreach (var file in baselineTarget?.CompileItems ?? [])
+                var baseCandidates = new HashSet<string>(StringComparer.Ordinal);
+                var baselineFiles = baselineTarget?.CompileItems ?? [];
+                foreach (var file in baselineFiles.Concat(changedProjectFiles))
                 {
+                    if (!baseCandidates.Add(file)) continue;
                     var path = Path.Combine(baselineRoot, file.Replace('/', Path.DirectorySeparatorChar));
                     baseSources.Add(File.Exists(path) ? File.ReadAllText(path) : null);
                 }
@@ -1112,12 +1130,10 @@ internal static class Program
     private static bool RestoreProjects(
         string repoRoot,
         SortedDictionary<string, List<string>> projects,
-        SortedDictionary<string, List<string>> deletedFilesByProject,
         out string error)
     {
         error = string.Empty;
         var projectFiles = projects.Keys
-            .Concat(deletedFilesByProject.Keys)
             .Distinct(StringComparer.Ordinal)
             .Where(project => File.Exists(Path.Combine(repoRoot, project)))
             .Order(StringComparer.Ordinal);

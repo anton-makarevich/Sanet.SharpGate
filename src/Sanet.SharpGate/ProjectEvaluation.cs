@@ -16,6 +16,19 @@ internal sealed class ProjectEvaluation(IReadOnlyList<ProjectTargetEvaluation> t
             target.TargetFramework ?? string.Empty,
             targetFramework ?? string.Empty,
             StringComparison.OrdinalIgnoreCase));
+
+    public static ProjectTargetEvaluation? MatchBaselineTarget(
+        ProjectEvaluation current,
+        ProjectEvaluation baseline,
+        ProjectTargetEvaluation currentTarget)
+    {
+        var match = baseline.FindTarget(currentTarget.TargetFramework);
+        if (match is not null) return match;
+
+        return current.Targets.Count == 1 && baseline.Targets.Count == 1
+            ? baseline.Targets[0]
+            : null;
+    }
 }
 
 internal sealed record ProjectUsing(string Name, string? Alias, bool Static);
@@ -94,6 +107,19 @@ internal static class MsBuildProjectEvaluator
         }
 
         return new ProjectEvaluation(targets);
+    }
+
+    public static void Restore(string rootDirectory, string projectFile)
+    {
+        var projectPath = Path.GetFullPath(
+            Path.Combine(rootDirectory, projectFile.Replace('/', Path.DirectorySeparatorChar)));
+        var result = Run("dotnet", ["restore", projectPath, "--verbosity", "quiet"], rootDirectory);
+        if (result.ExitCode != 0)
+        {
+            var details = (result.StandardOutput + result.StandardError).Trim();
+            throw new ProjectEvaluationException(
+                $"MSBuild restore failed for '{projectFile}': {details}");
+        }
     }
 
     private static EvaluationResult EvaluateWithMsBuild(
@@ -541,6 +567,7 @@ internal sealed class AnalysisContext : IDisposable
     private readonly Dictionary<string, IReadOnlyList<RoslynProjectCompilation>> _currentCompilations = new(StringComparer.Ordinal);
     private readonly Dictionary<(string BaseRef, string Project), IReadOnlyList<RoslynProjectCompilation>> _baselineCompilations = new();
     private readonly Dictionary<string, Dictionary<string, string>> _renamedProjects = new(StringComparer.Ordinal);
+    private readonly HashSet<(string BaseRef, string Project)> _restoredBaselineProjects = [];
 
     public AnalysisContext(string repoRoot)
     {
@@ -568,9 +595,20 @@ internal sealed class AnalysisContext : IDisposable
         {
             var snapshot = GetSnapshot(baseRef);
             var baselineProject = ResolveBaselineProject(baseRef, snapshot, key.Item2);
-            evaluation = baselineProject is null
-                ? ProjectEvaluation.Empty
-                : MsBuildProjectEvaluator.Evaluate(snapshot.Root, baselineProject);
+            if (baselineProject is null)
+            {
+                evaluation = ProjectEvaluation.Empty;
+            }
+            else
+            {
+                if (_restoredBaselineProjects.Add((baseRef, baselineProject)))
+                {
+                    MsBuildProjectEvaluator.Restore(snapshot.Root, baselineProject);
+                }
+
+                evaluation = MsBuildProjectEvaluator.Evaluate(snapshot.Root, baselineProject);
+            }
+
             _baselineEvaluations[key] = evaluation;
         }
 

@@ -95,6 +95,29 @@ public class GitDiffTests
     }
 
     [Fact]
+    public void RenamedFileSources_ComposesChainedRenames()
+    {
+        using var workspace = new TempDirectory();
+        ProcessRunner.InitializeRepository(workspace.Root);
+        workspace.WriteFile("src/App/A.csproj", "<Project />");
+        workspace.WriteFile("src/App/A.cs", "public class A;");
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        ProcessRunner.RunGit(workspace.Root, "checkout", "--quiet", "-b", "feature");
+        ProcessRunner.RunGit(workspace.Root, "mv", "src/App/A.csproj", "src/App/B.csproj");
+        ProcessRunner.RunGit(workspace.Root, "mv", "src/App/A.cs", "src/App/B.cs");
+        ProcessRunner.CommitAll(workspace.Root, "first rename");
+        ProcessRunner.RunGit(workspace.Root, "mv", "src/App/B.csproj", "src/App/C.csproj");
+        ProcessRunner.RunGit(workspace.Root, "mv", "src/App/B.cs", "src/App/C.cs");
+
+        var projects = Program.RenamedFileSources(workspace.Root, "main", "*.csproj");
+        var sources = Program.RenamedFileSources(workspace.Root, "main", "*.cs");
+
+        projects.ShouldNotBeNull()["src/App/C.csproj"].ShouldBe("src/App/A.csproj");
+        sources.ShouldNotBeNull()["src/App/C.cs"].ShouldBe("src/App/A.cs");
+    }
+
+    [Fact]
     public void ResolveBase_ExplicitMissingBase_Fails()
     {
         using var workspace = new TempDirectory();

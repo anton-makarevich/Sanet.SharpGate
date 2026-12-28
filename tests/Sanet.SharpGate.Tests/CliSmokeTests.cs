@@ -150,6 +150,42 @@ public class CliSmokeTests
         result.Output.ShouldContain("if:RESTORED:true");
     }
 
+    [Fact]
+    public void Cli_DeletionOnlyDiff_DoesNotRestoreWorkingTreeProject()
+    {
+        using var workspace = new TempDirectory();
+        ProcessRunner.InitializeRepository(workspace.Root);
+        workspace.WriteFile("tools/analyzer-gate/config.json", ValidConfig);
+        workspace.WriteFile(".editorconfig", MinimalEditorConfig);
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/Directory.Build.targets",
+            """
+            <Project>
+              <Target Name="WriteRestoreMarker" AfterTargets="Restore">
+                <WriteLinesToFile File="$(MSBuildProjectDirectory)/restore-ran.txt" Lines="restored" Overwrite="true" />
+              </Target>
+            </Project>
+            """);
+        workspace.WriteFile("src/App/Class1.cs", "public class Class1;\n");
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        File.Delete(Path.Combine(workspace.Root, "src", "App", "Class1.cs"));
+
+        var result = RunTool(workspace.Root);
+
+        result.ExitCode.ShouldBe(0, result.Output);
+        File.Exists(Path.Combine(workspace.Root, "src", "App", "restore-ran.txt")).ShouldBeFalse();
+    }
+
     private static (int ExitCode, string Output) RunTool(string workingDirectory, params string[] arguments)
     {
         var dll = typeof(Program).Assembly.Location;

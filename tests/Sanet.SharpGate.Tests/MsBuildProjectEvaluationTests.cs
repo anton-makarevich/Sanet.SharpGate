@@ -538,6 +538,209 @@ public class MsBuildProjectEvaluationTests
         File.Exists(Path.Combine(snapshot.Root, "src", "App", "Secret.cs")).ShouldBeTrue();
     }
 
+    [Fact]
+    public void FindNewSuppressions_RestoresBaselineProjects()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/Directory.Build.targets",
+            """
+            <Project>
+              <Target Name="WriteRestoredProps" AfterTargets="Restore">
+                <WriteLinesToFile File="$(MSBuildProjectDirectory)/obj/restored.props" Lines="&lt;Project&gt;&lt;PropertyGroup&gt;&lt;DefineConstants&gt;RESTORED&lt;/DefineConstants&gt;&lt;/PropertyGroup&gt;&lt;/Project&gt;" Overwrite="true" />
+              </Target>
+              <Import Project="obj/restored.props" Condition="Exists('obj/restored.props')" />
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/Example.cs",
+            """
+            public class Example
+            {
+            #if RESTORED
+                [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1506:Avoid excessive class coupling")]
+                public void Run() { }
+            #endif
+            }
+            """);
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+        ProcessRunner.Run(
+                workspace.Root,
+                "dotnet",
+                ["restore", "src/App/App.csproj", "--verbosity", "quiet"])
+            .ExitCode.ShouldBe(0);
+
+        workspace.WriteFile(
+            "src/App/Example.cs",
+            """
+            // comment edit only
+            public class Example
+            {
+            #if RESTORED
+                [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1506:Avoid excessive class coupling")]
+                public void Run() { }
+            #endif
+            }
+            """);
+
+        FindNewSuppressions(workspace.Root, "HEAD", "src/App/App.csproj", "src/App/Example.cs")
+            .ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void FindNewSuppressions_MatchesSoleBaselineTargetAfterRetarget()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/Example.cs",
+            """
+            public class Example
+            {
+            #pragma warning disable CA1506
+                public void Run() { }
+            #pragma warning restore CA1506
+            }
+            """);
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/Example.cs",
+            """
+            // comment edit only
+            public class Example
+            {
+            #pragma warning disable CA1506
+                public void Run() { }
+            #pragma warning restore CA1506
+            }
+            """);
+
+        FindNewSuppressions(workspace.Root, "HEAD", "src/App/App.csproj", "src/App/Example.cs")
+            .ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void FindSuspiciousRecordEqualityFindings_MatchesSoleBaselineTargetAfterRetarget()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/Member.cs",
+            """
+            namespace Sample;
+
+            public partial record Example(List<int> Items);
+            """);
+        workspace.WriteFile(
+            "src/App/Equality.cs",
+            """
+            namespace Sample;
+
+            public partial record Example
+            {
+                public virtual bool Equals(Example? other) => other is not null;
+                public override int GetHashCode() => 0;
+            }
+            """);
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+        File.Delete(Path.Combine(workspace.Root, "src", "App", "Equality.cs"));
+
+        var deletedFiles = new SortedDictionary<string, List<string>>(StringComparer.Ordinal)
+        {
+            ["src/App/App.csproj"] = ["src/App/Equality.cs"]
+        };
+        var findings = Program.FindSuspiciousRecordEqualityFindings(
+            workspace.Root,
+            "HEAD",
+            ProjectMap("src/App/App.csproj", "src/App/Member.cs"),
+            deletedFiles);
+
+        findings.ShouldHaveSingleItem().Message.ShouldContain("'Items'");
+    }
+
+    [Fact]
+    public void FindSuspiciousRecordEqualityFindings_AnalyzesChangedExcludedFiles()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+              <ItemGroup>
+                <Compile Remove="Excluded.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+        workspace.WriteFile("src/App/Excluded.cs", "public class Excluded;\n");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        workspace.WriteFile(
+            "src/App/Excluded.cs",
+            """
+            public record Excluded(List<int> Items);
+            """);
+
+        var findings = Program.FindSuspiciousRecordEqualityFindings(
+            workspace.Root,
+            "HEAD",
+            ProjectMap("src/App/App.csproj", "src/App/Excluded.cs"),
+            new SortedDictionary<string, List<string>>(StringComparer.Ordinal));
+
+        findings.ShouldHaveSingleItem().Message.ShouldContain("'Items'");
+    }
+
     private static SortedDictionary<string, List<string>> ProjectMap(
         string project,
         string file) =>

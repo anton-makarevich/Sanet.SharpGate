@@ -148,11 +148,10 @@ internal static class SuppressionScanner
                         file,
                         gatedRules,
                         currentCompilation);
-                    var baselineCompilation = baselineCompilations.FirstOrDefault(compilation =>
-                        string.Equals(
-                            compilation.TargetFramework ?? string.Empty,
-                            currentCompilation.TargetFramework ?? string.Empty,
-                            StringComparison.OrdinalIgnoreCase));
+                    var baselineCompilation = FindBaselineCompilation(
+                        currentCompilations,
+                        baselineCompilations,
+                        currentCompilation);
                     var baselineScan = ScanBaselineFile(
                         baselinePath,
                         baselineRoot,
@@ -227,6 +226,23 @@ internal static class SuppressionScanner
             extraTree,
             projectCompilation.PreprocessorSymbols,
             aliases: null);
+    }
+
+    private static RoslynProjectCompilation? FindBaselineCompilation(
+        IReadOnlyList<RoslynProjectCompilation> currentCompilations,
+        IReadOnlyList<RoslynProjectCompilation> baselineCompilations,
+        RoslynProjectCompilation currentCompilation)
+    {
+        var match = baselineCompilations.FirstOrDefault(compilation =>
+            string.Equals(
+                compilation.TargetFramework ?? string.Empty,
+                currentCompilation.TargetFramework ?? string.Empty,
+                StringComparison.OrdinalIgnoreCase));
+        if (match is not null) return match;
+
+        return currentCompilations.Count == 1 && baselineCompilations.Count == 1
+            ? baselineCompilations[0]
+            : null;
     }
 
     private static SuppressionScanResult? ScanBaselineFile(
