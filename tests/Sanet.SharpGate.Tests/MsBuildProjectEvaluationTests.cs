@@ -978,6 +978,164 @@ public class MsBuildProjectEvaluationTests
     }
 
     [Fact]
+    public void FindNewSuppressions_FileMovedBetweenProjectsUsesOriginalBaselineProject()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/App/A/A.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+                <DefineConstants>$(DefineConstants);FEATURE</DefineConstants>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/A/Example.cs",
+            """
+            public class Example
+            {
+            #if FEATURE
+            #pragma warning disable CA1506
+                public void Run() { }
+            #pragma warning restore CA1506
+            #endif
+            }
+            """);
+        workspace.WriteFile(
+            "src/App/B/B.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile("src/App/B/Existing.cs", "public class Existing;\n");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        workspace.WriteFile(
+            "src/App/B/B.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+                <DefineConstants>$(DefineConstants);FEATURE</DefineConstants>
+              </PropertyGroup>
+            </Project>
+            """);
+        File.Delete(Path.Combine(workspace.Root, "src", "App", "A", "Example.cs"));
+        workspace.WriteFile(
+            "src/App/B/Example.cs",
+            """
+            public class Example
+            {
+            #if FEATURE
+            #pragma warning disable CA1506
+                public void Run() { }
+            #pragma warning restore CA1506
+            #endif
+            }
+            """);
+
+        var projects = new SortedDictionary<string, List<string>>(StringComparer.Ordinal)
+        {
+            ["src/App/B/B.csproj"] = ["src/App/B/Example.cs"]
+        };
+        var configuration = new AnalyzerGateConfiguration(
+            ["src/App/"],
+            [],
+            [],
+            "CodeMetricsConfig.txt",
+            "src/App/B/B.csproj",
+            "tools/analyzer-gate/exclusions.txt");
+        var rules = EditorConfigRuleSet.Parse(
+            """
+            root = true
+
+            [*.cs]
+            dotnet_diagnostic.CA1506.severity = warning
+            """);
+
+        Program.FindNewSuppressions(
+                workspace.Root,
+                "HEAD",
+                projects,
+                configuration,
+                rules,
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["src/App/B/Example.cs"] = "src/App/A/Example.cs"
+                })
+            .ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void FindSuspiciousRecordEqualityFindings_DeletionOnlyDiffReadsRestoreGeneratedHeadSources()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+              <ItemGroup>
+                <Compile Include="obj/Equality.g.cs" Condition="Exists('obj/Equality.g.cs')" />
+              </ItemGroup>
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/Directory.Build.targets",
+            """
+            <Project>
+              <Target Name="WriteGeneratedEquality" AfterTargets="Restore">
+                <MakeDir Directories="$(MSBuildProjectDirectory)/obj" />
+                <Copy SourceFiles="$(MSBuildProjectDirectory)/EqualityTemplate.txt" DestinationFiles="$(MSBuildProjectDirectory)/obj/Equality.g.cs" />
+              </Target>
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/EqualityTemplate.txt",
+            """
+            namespace Sample;
+
+            public partial record Example
+            {
+                public virtual bool Equals(Example? other) => other is not null;
+                public override int GetHashCode() => 0;
+            }
+            """);
+        workspace.WriteFile(
+            "src/App/Member.cs",
+            """
+            namespace Sample;
+
+            public partial record Example(List<int> Items);
+            """);
+        workspace.WriteFile("src/App/Unrelated.cs", "public class Unrelated;\n");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        File.Delete(Path.Combine(workspace.Root, "src", "App", "Unrelated.cs"));
+
+        var deletedFiles = new SortedDictionary<string, List<string>>(StringComparer.Ordinal)
+        {
+            ["src/App/App.csproj"] = ["src/App/Unrelated.cs"]
+        };
+        var findings = Program.FindSuspiciousRecordEqualityFindings(
+            workspace.Root,
+            "HEAD",
+            new SortedDictionary<string, List<string>>(StringComparer.Ordinal),
+            deletedFiles);
+
+        findings.ShouldBeEmpty();
+    }
+
+    [Fact]
     public void BaselineSnapshot_CreateWithMissingBaseRef_ThrowsAndCleansUpTempFiles()
     {
         using var workspace = new TempDirectory();

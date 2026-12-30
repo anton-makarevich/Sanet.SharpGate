@@ -658,6 +658,7 @@ internal static class Program
             var currentEvaluation = projects.ContainsKey(project)
                 ? context.EvaluateCurrent(project)
                 : context.EvaluateCurrentInIsolatedCopy(project);
+            var currentRoot = context.GetCurrentRoot(project);
 
             var headFiles = new List<string>();
             var headSources = new List<string?>();
@@ -666,7 +667,7 @@ internal static class Program
             {
                 if (!headCandidates.Add(file)) continue;
                 headFiles.Add(file);
-                var path = Path.Combine(repoRoot, file.Replace('/', Path.DirectorySeparatorChar));
+                var path = Path.Combine(currentRoot, file.Replace('/', Path.DirectorySeparatorChar));
                 headSources.Add(File.Exists(path) ? File.ReadAllText(path) : null);
             }
 

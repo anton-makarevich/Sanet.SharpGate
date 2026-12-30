@@ -698,30 +698,18 @@ internal sealed class AnalysisContext : IDisposable
             }
         }
 
-        var key = (baseRef, baselineProject ?? normalizedProject);
-        if (!_baselineEvaluations.TryGetValue(key, out var evaluation))
-        {
-            if (baselineProject is null)
-            {
-                evaluation = ProjectEvaluation.Empty;
-            }
-            else
-            {
-                if (_restoredBaselineProjects.Add((baseRef, baselineProject)))
-                {
-                    MsBuildProjectEvaluator.Restore(snapshot.Root, baselineProject);
-                }
-
-                evaluation = MsBuildProjectEvaluator.Evaluate(snapshot.Root, baselineProject);
-            }
-
-            _baselineEvaluations[key] = evaluation;
-        }
-
-        return evaluation;
+        return GetOrEvaluateResolvedBaseline(baseRef, snapshot, baselineProject, normalizedProject);
     }
 
     public string GetBaselineRoot(string baseRef) => GetSnapshot(baseRef).Root;
+
+    public string GetCurrentRoot(string project)
+    {
+        var key = Program.NormalizePath(project);
+        return _isolatedCurrentEvaluations.ContainsKey(key) && _workingTreeSnapshot is not null
+            ? _workingTreeSnapshot.Root
+            : RepoRoot;
+    }
 
     public RoslynProjectCompilation GetCurrentCompilation(string project)
     {
@@ -745,14 +733,13 @@ internal sealed class AnalysisContext : IDisposable
     {
         var normalizedProject = Program.NormalizePath(project);
         var snapshot = GetSnapshot(baseRef);
-        var baselineProject = ResolveBaselineProject(baseRef, snapshot, normalizedProject);
-        if (baselineProject is null && baselineFile is not null)
-        {
-            baselineProject = ResolveBaselineProjectForFile(
-                baseRef,
-                snapshot,
-                Program.NormalizePath(baselineFile));
-        }
+        var baselineProject = baselineFile is not null
+            ? ResolveBaselineProjectForFile(
+                  baseRef,
+                  snapshot,
+                  Program.NormalizePath(baselineFile))
+              ?? ResolveBaselineProject(baseRef, snapshot, normalizedProject)
+            : ResolveBaselineProject(baseRef, snapshot, normalizedProject);
 
         var keyProject = baselineProject ?? normalizedProject;
         var key = (baseRef, keyProject);
@@ -760,7 +747,7 @@ internal sealed class AnalysisContext : IDisposable
         {
             compilation = RoslynProjectCompilation.Create(
                 GetBaselineRoot(baseRef),
-                EvaluateBaseline(baseRef, keyProject));
+                GetOrEvaluateResolvedBaseline(baseRef, snapshot, baselineProject, normalizedProject));
             _baselineCompilations[key] = compilation;
         }
 
@@ -788,6 +775,33 @@ internal sealed class AnalysisContext : IDisposable
         }
 
         return snapshot;
+    }
+
+    private ProjectEvaluation GetOrEvaluateResolvedBaseline(
+        string baseRef,
+        BaselineSnapshot snapshot,
+        string? baselineProject,
+        string fallbackKeyProject)
+    {
+        var key = (baseRef, baselineProject ?? fallbackKeyProject);
+        if (_baselineEvaluations.TryGetValue(key, out var evaluation)) return evaluation;
+
+        if (baselineProject is null)
+        {
+            evaluation = ProjectEvaluation.Empty;
+        }
+        else
+        {
+            if (_restoredBaselineProjects.Add((baseRef, baselineProject)))
+            {
+                MsBuildProjectEvaluator.Restore(snapshot.Root, baselineProject);
+            }
+
+            evaluation = MsBuildProjectEvaluator.Evaluate(snapshot.Root, baselineProject);
+        }
+
+        _baselineEvaluations[key] = evaluation;
+        return evaluation;
     }
 
     private string? ResolveBaselineProject(
@@ -836,7 +850,11 @@ internal sealed class AnalysisContext : IDisposable
                     .Order(StringComparer.Ordinal);
                 foreach (var candidate in candidates)
                 {
-                    var evaluation = EvaluateBaseline(baseRef, candidate);
+                    var evaluation = GetOrEvaluateResolvedBaseline(
+                        baseRef,
+                        snapshot,
+                        candidate,
+                        candidate);
                     if (evaluation.CompileItems.Contains(baselineFile, StringComparer.Ordinal))
                     {
                         return candidate;
