@@ -628,4 +628,21 @@ public class SuspiciousRecordEqualityTests
         Program.FindSuspiciousRecordMembersInSources([memberSource, equalitySource])
             .ShouldBeEmpty();
     }
+
+    [Theory]
+    [InlineData("bool")]
+    [InlineData("System.Boolean")]
+    [InlineData("global::System.Boolean")]
+    public void IgnoresExplicitEqualityWithQualifiedBooleanReturnType(string boolType)
+    {
+        var source = $$"""
+            public record Example(List<int> Items)
+            {
+                public virtual {{boolType}} Equals(Example? other) => false;
+                public override int GetHashCode() => 0;
+            }
+            """;
+
+        Program.FindSuspiciousRecordMembers(source).ShouldBeEmpty();
+    }
 }

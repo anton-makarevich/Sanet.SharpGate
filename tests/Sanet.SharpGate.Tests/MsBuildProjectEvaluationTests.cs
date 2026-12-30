@@ -754,6 +754,118 @@ public class MsBuildProjectEvaluationTests
         findings.ShouldHaveSingleItem().Message.ShouldContain("'Items'");
     }
 
+    [Fact]
+    public void EvaluateBaseline_ProjectMissingInBaseRevision_ReturnsEmptyEvaluation()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile("README.txt", "baseline");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        using var context = new AnalysisContext(workspace.Root);
+        var evaluation = context.EvaluateBaseline("HEAD", "src/App/App.csproj");
+
+        var target = evaluation.Targets.ShouldHaveSingleItem();
+        target.TargetFramework.ShouldBeNull();
+        target.CompileItems.ShouldBeEmpty();
+        target.DefineConstants.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void Evaluate_ProjectWithoutUsingItems_HasNoGlobalUsings()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+                <ImplicitUsings>disable</ImplicitUsings>
+                <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+              </PropertyGroup>
+              <ItemGroup>
+                <Compile Include="Main.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+        workspace.WriteFile("src/App/Main.cs", "public class Main;");
+
+        var target = MsBuildProjectEvaluator.Evaluate(workspace.Root, "src/App/App.csproj")
+            .Targets.ShouldHaveSingleItem();
+
+        target.CompileItems.ShouldBe(["src/App/Main.cs"]);
+        target.Usings.ShouldBeEmpty();
+        RoslynProjectCompilation.GlobalUsingsLines(target).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void Evaluate_LegacyProjectWithoutSdkOrImports_EnumeratesDirectorySources()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile("src/App/App.csproj", "<Project />");
+        workspace.WriteFile("src/App/Main.cs", "public class Main;");
+        workspace.WriteFile("src/App/obj/Generated.cs", "public class Generated;");
+
+        var evaluation = MsBuildProjectEvaluator.Evaluate(workspace.Root, "src/App/App.csproj");
+
+        evaluation.Targets.ShouldHaveSingleItem().CompileItems.ShouldBe(["src/App/Main.cs"]);
+    }
+
+    [Fact]
+    public void Evaluate_LegacyProjectWithImport_DoesNotEnumerateDirectorySources()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            "<Project><Import Project=\"shared.props\" Condition=\"false\" /></Project>");
+        workspace.WriteFile("src/App/Main.cs", "public class Main;");
+
+        var evaluation = MsBuildProjectEvaluator.Evaluate(workspace.Root, "src/App/App.csproj");
+
+        evaluation.Targets.ShouldHaveSingleItem().CompileItems.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void Restore_MissingProject_ThrowsWithProjectNameAndDetails()
+    {
+        using var workspace = new TempDirectory();
+
+        var exception = Should.Throw<ProjectEvaluationException>(
+            () => MsBuildProjectEvaluator.Restore(workspace.Root, "src/Missing/App.csproj"));
+
+        exception.Message.ShouldContain("MSBuild restore failed for 'src/Missing/App.csproj'");
+    }
+
+    [Fact]
+    public void Evaluate_MalformedProject_ThrowsWithEvaluationDetails()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile("src/App/App.csproj", "<Project><PropertyGroup>");
+
+        var exception = Should.Throw<ProjectEvaluationException>(
+            () => MsBuildProjectEvaluator.Evaluate(workspace.Root, "src/App/App.csproj"));
+
+        exception.Message.ShouldContain("MSBuild evaluation failed for 'src/App/App.csproj'");
+    }
+
+    [Fact]
+    public void BaselineSnapshot_CreateWithMissingBaseRef_ThrowsAndCleansUpTempFiles()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile("Example.cs", "public class Example;");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+        var before = Directory.GetFileSystemEntries(Path.GetTempPath(), "sharpgate-baseline-*");
+
+        var exception = Should.Throw<ProjectEvaluationException>(
+            () => BaselineSnapshot.Create(workspace.Root, "does-not-exist"));
+
+        exception.Message.ShouldContain("could not read baseline revision 'does-not-exist'");
+        var after = Directory.GetFileSystemEntries(Path.GetTempPath(), "sharpgate-baseline-*");
+        after.Except(before).ShouldBeEmpty();
+    }
+
     private static SortedDictionary<string, List<string>> ProjectMap(
         string project,
         string file) =>
