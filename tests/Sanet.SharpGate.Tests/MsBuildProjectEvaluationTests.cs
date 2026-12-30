@@ -1152,6 +1152,114 @@ public class MsBuildProjectEvaluationTests
         after.Except(before).ShouldBeEmpty();
     }
 
+    [Fact]
+    public void Evaluate_LegacyProjectWithoutImplicitSymbolsTarget_FallsBackToPlainEvaluation()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile("src/App/App.csproj", """
+            <Project>
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+                <ImplicitUsings>enable</ImplicitUsings>
+              </PropertyGroup>
+              <ItemGroup>
+                <Compile Include="Example.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+        workspace.WriteFile("src/App/Example.cs", "public class Example;\n");
+
+        var evaluation = MsBuildProjectEvaluator.Evaluate(workspace.Root, "src/App/App.csproj");
+
+        evaluation.TargetFramework.ShouldBe("net11.0");
+        evaluation.CompileItems.ShouldBe(["src/App/Example.cs"]);
+        evaluation.ImplicitUsings.ShouldBeTrue();
+        evaluation.DefineConstants.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void Evaluate_DuplicateImportWarning_DoesNotBreakEvaluation()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile("Directory.Build.targets", "<Project />");
+        workspace.WriteFile("App.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+              <Import Project="Directory.Build.targets" />
+            </Project>
+            """);
+        workspace.WriteFile("Example.cs", "public class Example;\n");
+
+        var evaluation = MsBuildProjectEvaluator.Evaluate(workspace.Root, "App.csproj");
+
+        evaluation.TargetFramework.ShouldBe("net11.0");
+        evaluation.CompileItems.ShouldBe(["Example.cs"]);
+        evaluation.DefineConstants.ShouldContain("NET11_0");
+    }
+
+    [Fact]
+    public void WorkingTreeSnapshot_CreateOutsideGitRepository_ThrowsWithDetailsAndCleansUp()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile("Example.cs", "public class Example;");
+        var before = Directory.GetFileSystemEntries(Path.GetTempPath(), "sharpgate-working-*");
+
+        var exception = Should.Throw<ProjectEvaluationException>(
+            () => WorkingTreeSnapshot.Create(workspace.Root));
+
+        exception.Message.ShouldContain("could not snapshot the working tree");
+        exception.Message.ShouldContain("not a git repository");
+        var after = Directory.GetFileSystemEntries(Path.GetTempPath(), "sharpgate-working-*");
+        after.Except(before).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void EvaluateBaseline_ProjectFileReplacedInHead_ResolvesBaselineFromChangedFile()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile("src/App/Old.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+                <DefineConstants>BASE_ONLY</DefineConstants>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile("src/App/Example.cs", "public record Example(int[] Values);");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        File.Delete(Path.Combine(workspace.Root, "src", "App", "Old.csproj"));
+        workspace.WriteFile(
+            "src/App/New.csproj",
+            """
+            <!-- A project file with intentionally dissimilar content to avoid git rename detection. -->
+            <Project>
+              <PropertyGroup>
+                <OutputType>Library</OutputType>
+                <AssemblyName>Replacement</AssemblyName>
+                <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+                <DefineConstants>HEAD_ONLY</DefineConstants>
+                <Nullable>disable</Nullable>
+                <LangVersion>preview</LangVersion>
+                <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+              </PropertyGroup>
+              <ItemGroup>
+                <Compile Include="Example.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+
+        using var context = new AnalysisContext(workspace.Root);
+        var evaluation = context.EvaluateBaseline("HEAD", "src/App/New.csproj", ["src/App/Example.cs"]);
+
+        evaluation.DefineConstants.ShouldContain("BASE_ONLY");
+        evaluation.DefineConstants.ShouldNotContain("HEAD_ONLY");
+        evaluation.CompileItems.ShouldContain("src/App/Example.cs");
+    }
+
     private static SortedDictionary<string, List<string>> ProjectMap(
         string project,
         string file) =>

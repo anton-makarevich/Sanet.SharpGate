@@ -58,6 +58,38 @@ public class RoslynProjectCompilationTests
         project.Compilation.GetTypeByMetadataName("Always").ShouldNotBeNull();
     }
 
+    [Fact]
+    public void Create_UnreadableCompileItem_ThrowsWithClearError()
+    {
+        using var workspace = new TempDirectory();
+        var brokenPath = workspace.WriteFile("Broken.cs", "public class Broken;\n");
+        workspace.WriteFile("Valid.cs", "public class Valid;\n");
+        var evaluation = new ProjectEvaluation(
+            "net11.0",
+            ["Broken.cs", "Valid.cs"],
+            new HashSet<string>(StringComparer.Ordinal),
+            implicitUsings: false,
+            usings: []);
+        using FileStream? exclusiveLock = OperatingSystem.IsWindows()
+            ? new FileStream(brokenPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+            : null;
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(brokenPath, UnixFileMode.None);
+        try
+        {
+            var exception = Should.Throw<ProjectEvaluationException>(
+                () => RoslynProjectCompilation.Create(workspace.Root, evaluation));
+
+            exception.Message.ShouldContain("could not read compile item 'Broken.cs'");
+        }
+        finally
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(brokenPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+        }
+    }
+
     private static ProjectEvaluation Evaluation(
         bool implicitUsings = false,
         IReadOnlyList<ProjectUsing>? usings = null) =>
