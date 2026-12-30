@@ -58,6 +58,29 @@ public class RoslynProjectCompilationTests
         project.Compilation.GetTypeByMetadataName("Always").ShouldNotBeNull();
     }
 
+    [Fact]
+    public void Create_UnreadableCompileItem_ThrowsWithClearError()
+    {
+        using var workspace = new TempDirectory();
+        var lockedPath = workspace.WriteFile("Locked.cs", "public class Locked;\n");
+        using var exclusiveHandle = new FileStream(
+            lockedPath,
+            FileMode.Open,
+            FileAccess.ReadWrite,
+            FileShare.None);
+        var evaluation = new ProjectEvaluation(
+            "net11.0",
+            ["Locked.cs"],
+            new HashSet<string>(StringComparer.Ordinal),
+            implicitUsings: false,
+            usings: []);
+
+        var exception = Should.Throw<ProjectEvaluationException>(
+            () => RoslynProjectCompilation.Create(workspace.Root, evaluation));
+
+        exception.Message.ShouldContain("could not read compile item 'Locked.cs'");
+    }
+
     private static ProjectEvaluation Evaluation(
         bool implicitUsings = false,
         IReadOnlyList<ProjectUsing>? usings = null) =>

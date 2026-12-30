@@ -2160,6 +2160,19 @@ public class SuppressionScanTests
             .ShouldBe(["Target"]);
     }
 
+    [Fact]
+    public void FindNewSuppressionsIn_MalformedRuleArgumentExpression_IsReportedUnresolvable()
+    {
+        const string current = """
+            [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1506" + )]
+            public class Example { }
+            """;
+
+        var failures = FindSuppressionsIn("Example.cs", null, current);
+
+        failures.ShouldHaveSingleItem().ShouldContain("cannot be resolved");
+    }
+
     private static string SpecialMemberSource(string declaration, bool pragma)
     {
         var suppression = pragma

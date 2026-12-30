@@ -1152,6 +1152,146 @@ public class MsBuildProjectEvaluationTests
         after.Except(before).ShouldBeEmpty();
     }
 
+    [Fact]
+    public void Evaluate_NonSdkProjectWithTargetFramework_FallsBackWhenImplicitSymbolsTargetMissing()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project>
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+              <ItemGroup>
+                <Compile Include="Main.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+        workspace.WriteFile("src/App/Main.cs", "public class Main;");
+
+        var evaluation = MsBuildProjectEvaluator.Evaluate(workspace.Root, "src/App/App.csproj");
+
+        evaluation.TargetFramework.ShouldBe("net11.0");
+        evaluation.CompileItems.ShouldBe(["src/App/Main.cs"]);
+    }
+
+    [Fact]
+    public void Evaluate_UsingItemWithLowercaseAliasMetadata_ProducesGlobalUsingAlias()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+                <ImplicitUsings>disable</ImplicitUsings>
+                <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+              </PropertyGroup>
+              <ItemGroup>
+                <Compile Include="Main.cs" />
+                <Using Include="System.Text" alias="Text" />
+                <Using Include="System.Linq" />
+              </ItemGroup>
+            </Project>
+            """);
+        workspace.WriteFile("src/App/Main.cs", "public class Main;");
+
+        var evaluation = MsBuildProjectEvaluator.Evaluate(workspace.Root, "src/App/App.csproj");
+
+        RoslynProjectCompilation.GlobalUsingsLines(evaluation)
+            .ShouldContain("global using Text = System.Text;");
+        RoslynProjectCompilation.GlobalUsingsLines(evaluation)
+            .ShouldContain("global using System.Linq;");
+    }
+
+    [Fact]
+    public void WorkingTreeSnapshot_CreateWithLockedFile_ThrowsAndCleansUp()
+    {
+        using var workspace = new TempDirectory();
+        ProcessRunner.InitializeRepository(workspace.Root);
+        var lockedPath = workspace.WriteFile("Example.cs", "public class Example;");
+        using var exclusiveHandle = new FileStream(
+            lockedPath,
+            FileMode.Open,
+            FileAccess.ReadWrite,
+            FileShare.None);
+        var before = Directory.GetFileSystemEntries(Path.GetTempPath(), "sharpgate-working-*");
+
+        using var context = new AnalysisContext(workspace.Root);
+        var exception = Should.Throw<ProjectEvaluationException>(
+            () => context.EvaluateCurrentInIsolatedCopy("App.csproj"));
+
+        exception.Message.ShouldContain("could not snapshot the working tree");
+        var after = Directory.GetFileSystemEntries(Path.GetTempPath(), "sharpgate-working-*");
+        after.Except(before).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void EvaluateBaseline_RenamedProject_UsesOriginalBaselineEvaluation()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/App/Old.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+                <DefineConstants>BASE_ONLY</DefineConstants>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile("src/App/Example.cs", "public class Example;");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+        ProcessRunner.RunGit(workspace.Root, "checkout", "--quiet", "-b", "feature");
+        ProcessRunner.RunGit(workspace.Root, "mv", "src/App/Old.csproj", "src/App/New.csproj");
+        ProcessRunner.CommitAll(workspace.Root, "rename project");
+
+        using var context = new AnalysisContext(workspace.Root);
+        var evaluation = context.EvaluateBaseline("main", "src/App/New.csproj");
+
+        evaluation.DefineConstants.ShouldContain("BASE_ONLY");
+        evaluation.CompileItems.ShouldContain("src/App/Example.cs");
+    }
+
+    [Fact]
+    public void EvaluateBaseline_NewProjectFallsBackToBaselineFilesOwningProject()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+                <DefineConstants>BASE_ONLY</DefineConstants>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile("src/App/Example.cs", "public class Example;");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        workspace.WriteFile(
+            "src/App/New.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+                <DefineConstants>HEAD_ONLY</DefineConstants>
+              </PropertyGroup>
+            </Project>
+            """);
+
+        using var context = new AnalysisContext(workspace.Root);
+        var evaluation = context.EvaluateBaseline("HEAD", "src/App/New.csproj", ["src/App/Example.cs"]);
+
+        evaluation.DefineConstants.ShouldContain("BASE_ONLY");
+        evaluation.DefineConstants.ShouldNotContain("HEAD_ONLY");
+    }
+
     private static SortedDictionary<string, List<string>> ProjectMap(
         string project,
         string file) =>

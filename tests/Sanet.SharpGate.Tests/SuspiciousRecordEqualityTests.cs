@@ -661,4 +661,35 @@ public class SuspiciousRecordEqualityTests
 
         Program.FindSuspiciousRecordMembers(source).ShouldBeEmpty();
     }
+
+    [Fact]
+    public void FindsAliasQualifiedCollectionMemberType()
+    {
+        const string source = """
+            public record Example
+            {
+                public global::List<int> Items { get; init; }
+            }
+            """;
+
+        var finding = Program.FindSuspiciousRecordMembers(source).ShouldHaveSingleItem();
+
+        finding.Member.ShouldBe("Items");
+        finding.Type.ShouldBe("global::List<int>");
+    }
+
+    [Fact]
+    public void DoesNotExemptEqualsOverloadWithNonBooleanReturnType()
+    {
+        const string source = """
+            public record Example(List<int> Items)
+            {
+                public (bool, bool) Equals(Example? other) => (false, false);
+            }
+            """;
+
+        Program.FindSuspiciousRecordMembers(source)
+            .ShouldHaveSingleItem()
+            .Member.ShouldBe("Items");
+    }
 }

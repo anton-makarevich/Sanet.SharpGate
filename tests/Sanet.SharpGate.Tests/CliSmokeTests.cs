@@ -256,6 +256,43 @@ public class CliSmokeTests
         result.Output.ShouldContain("EVALUATION_FAILURE_MARKER");
     }
 
+    [Fact]
+    public void Cli_DeletionOnlyDiffWithBrokenBaselineEvaluation_FailsWithReadableError()
+    {
+        using var workspace = new TempDirectory();
+        ProcessRunner.InitializeRepository(workspace.Root);
+        workspace.WriteFile("tools/analyzer-gate/config.json", ValidConfig);
+        workspace.WriteFile(".editorconfig", MinimalEditorConfig);
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/Directory.Build.targets",
+            """
+            <Project>
+              <Target Name="BreakEvaluation" BeforeTargets="AddImplicitDefineConstants">
+                <Error Text="DELETION_EVALUATION_FAILURE" />
+              </Target>
+            </Project>
+            """);
+        workspace.WriteFile("src/App/Example.cs", "public class Example;\n");
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        File.Delete(Path.Combine(workspace.Root, "src", "App", "Example.cs"));
+
+        var result = RunTool(workspace.Root);
+
+        result.ExitCode.ShouldBe(1);
+        result.Output.ShouldContain("MSBuild evaluation failed for 'src/App/App.csproj'");
+        result.Output.ShouldContain("DELETION_EVALUATION_FAILURE");
+    }
+
     private static (int ExitCode, string Output) RunTool(string workingDirectory, params string[] arguments)
     {
         var dll = typeof(Program).Assembly.Location;

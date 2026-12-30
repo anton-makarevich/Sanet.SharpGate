@@ -89,4 +89,19 @@ public class AnalyzerGateTests
         masked.ShouldStartWith("var text = ");
         masked.Length.ShouldBe(source.Length);
     }
+
+    [Theory]
+    [InlineData("var text = \"unfinished", "unfinished")]
+    [InlineData("var text = \"\"\"unfinished", "unfinished")]
+    [InlineData("var text = 1; /* unfinished", "unfinished")]
+    public void MaskLiteralsAndComments_UnterminatedToken_MasksThroughEndOfSource(
+        string source,
+        string forbidden)
+    {
+        var masked = Program.MaskLiteralsAndComments(source);
+
+        masked.ShouldNotContain(forbidden);
+        masked.Length.ShouldBe(source.Length);
+        masked.Count(character => character == '\n').ShouldBe(source.Count(character => character == '\n'));
+    }
 }
