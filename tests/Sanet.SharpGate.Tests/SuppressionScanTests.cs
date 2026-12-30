@@ -2160,6 +2160,44 @@ public class SuppressionScanTests
             .ShouldBe(["Target"]);
     }
 
+    [Fact]
+    public void FindProjectGlobalAliases_GlobalQualifiedNameWithConflictingType_RecognizesAliasByFullName()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "Aliases.cs",
+            """
+            global using Hidden = global::System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;
+            namespace System.Diagnostics
+            {
+                public class CodeAnalysis
+                {
+                    public class SuppressMessageAttribute { }
+                }
+            }
+            """);
+        workspace.WriteFile("App.csproj", "<Project />");
+
+        Program.FindProjectGlobalAliases(workspace.Root, "App.csproj").ShouldContain("Hidden");
+    }
+
+    [Fact]
+    public void FindNewSuppressionsIn_AliasedAttributeWithExtraPositionalArgument_StillDetectsSuppression()
+    {
+        const string source = """
+            using Hidden = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;
+            public class Example
+            {
+                [Hidden("Design", "CA1506:Avoid excessive class coupling", "extra")]
+                public void Run() { }
+            }
+            """;
+
+        var failures = FindSuppressionsIn("Example.cs", null, source);
+
+        failures.ShouldHaveSingleItem().ShouldContain("member:Example.Run()");
+    }
+
     private static string SpecialMemberSource(string declaration, bool pragma)
     {
         var suppression = pragma
