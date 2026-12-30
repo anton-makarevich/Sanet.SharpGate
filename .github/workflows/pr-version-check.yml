@@ -1,0 +1,23 @@
+name: PR Version Check
+
+# Thin caller for the shared Sanet.Forge version gate. Callers own the trigger
+# and path filters; the shared workflow owns version comparison.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/**'
+      # Agent instruction files are docs, not shipped code — no version bump needed.
+      - '!src/**/AGENTS.md'
+
+permissions: {}
+
+jobs:
+  check-version:
+    uses: anton-makarevich/Sanet.Forge/.github/workflows/pr-version-check.yml@7f79129bdcbad1a89b89d71c3aae96bf28fe81a8
+    permissions:
+      contents: read
+    with:
+      version_file: Directory.Build.props
+      version_property: Version
