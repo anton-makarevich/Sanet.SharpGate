@@ -37,6 +37,9 @@ Guidance for AI coding agents working in Sanet.SharpGate.
 - Analyzer gate self-configuration lives in `tools/analyzer-gate/`; rule
   severities live in root `.editorconfig` and thresholds in
   `CodeMetricsConfig.txt`.
+- SharpGate intentionally supports single-target (`TargetFramework`) projects only and rejects
+  multi-target (`TargetFrameworks`) projects. This is a maintainer decision: internal projects
+  target the latest .NET runtime, so multi-target evaluation is out of scope.
 
 ## Commands
 

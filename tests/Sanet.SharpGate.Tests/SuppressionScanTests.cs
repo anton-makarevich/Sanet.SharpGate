@@ -254,6 +254,46 @@ public class SuppressionScanTests
     }
 
     [Fact]
+    public void FindNewSuppressionsIn_CommentAddedInsideUsingDirective_Passes()
+    {
+        const string baseline = """
+            #pragma warning disable IDE0005
+            using System;
+            #pragma warning restore IDE0005
+            """;
+        const string current = """
+            #pragma warning disable IDE0005
+            using /*comment*/ System;
+            #pragma warning restore IDE0005
+            """;
+
+        FindSuppressionsIn("Example.cs", baseline, current).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void FindNewSuppressionsIn_CommentAddedInsideParameterList_Passes()
+    {
+        const string baseline = """
+            public class Example
+            {
+            #pragma warning disable S3776
+                public void Run(int value) { }
+            #pragma warning restore S3776
+            }
+            """;
+        const string current = """
+            public class Example
+            {
+            #pragma warning disable S3776
+                public void Run(/*comment*/ int value) { }
+            #pragma warning restore S3776
+            }
+            """;
+
+        FindSuppressionsIn("Example.cs", baseline, current).ShouldBeEmpty();
+    }
+
+    [Fact]
     public void SuppressionScopes_PragmaOverAField_AttributesTheRuleToTheField()
     {
         const string source = """
@@ -1993,5 +2033,139 @@ public class SuppressionScanTests
         var failures = FindSuppressionsIn("Example.cs", null, current);
 
         failures.ShouldHaveSingleItem().ShouldContain("AG0001");
+    }
+
+    [Fact]
+    public void FindNewSuppressionsIn_NamespaceCommentTrivia_KeepsTheSameScope()
+    {
+        const string baseline = """
+            namespace A.B
+            {
+                public class Example
+                {
+                #pragma warning disable S3776
+                    public void Run() { }
+                #pragma warning restore S3776
+                }
+            }
+            """;
+        const string current = """
+            namespace A/*comment*/.B
+            {
+                public class Example
+                {
+                #pragma warning disable S3776
+                    public void Run() { }
+                #pragma warning restore S3776
+                }
+            }
+            """;
+
+        FindSuppressionsIn("Example.cs", baseline, current).ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("public Example() { }", "member:Example.Example()")]
+    [InlineData("~Example() { }", "member:Example.~Example")]
+    [InlineData(
+        "public static Example operator +(Example left, Example right) => left;",
+        "member:Example.operator+(Exampleleft,Exampleright)")]
+    [InlineData(
+        "public static implicit operator int(Example value) => 0;",
+        "member:Example.operatorint(Examplevalue)")]
+    [InlineData(
+        "public event System.EventHandler Changed { add { } remove { } }",
+        "member:Example.Changed")]
+    [InlineData(
+        "public int this[int index] { get => 0; set { } }",
+        "member:Example.this[intindex]")]
+    public void SuppressionScopes_AttributeOnSpecialMember_AttributesToThatMember(
+        string declaration,
+        string expectedScope)
+    {
+        var source = SpecialMemberSource(declaration, pragma: false);
+
+        var scopes = Suppressions(source);
+
+        scopes.ShouldContainKey(("CA1506", expectedScope));
+    }
+
+    [Theory]
+    [InlineData("public Example() { }", "member:Example.Example()")]
+    [InlineData("~Example() { }", "member:Example.~Example")]
+    [InlineData(
+        "public static Example operator +(Example left, Example right) => left;",
+        "member:Example.operator+(Exampleleft,Exampleright)")]
+    [InlineData(
+        "public static implicit operator int(Example value) => 0;",
+        "member:Example.operatorint(Examplevalue)")]
+    [InlineData(
+        "public event System.EventHandler Changed { add { } remove { } }",
+        "member:Example.Changed")]
+    [InlineData(
+        "public int this[int index] { get => 0; set { } }",
+        "member:Example.this[intindex]")]
+    public void FindNewSuppressionsIn_PragmaOverSpecialMember_ReportsThatScope(
+        string declaration,
+        string expectedScope)
+    {
+        var source = SpecialMemberSource(declaration, pragma: true);
+
+        var failures = FindSuppressionsIn("Example.cs", string.Empty, source);
+
+        failures.ShouldHaveSingleItem().ShouldContain($"covering {expectedScope}");
+    }
+
+    [Fact]
+    public void SuppressionScopes_NamedCheckIdAndCategoryArguments_ResolvesRuleId()
+    {
+        const string source = """
+            public class Example
+            {
+                [System.Diagnostics.CodeAnalysis.SuppressMessage(
+                    category: "Design",
+                    checkId: "CA1506:Avoid excessive class coupling")]
+                public void Run() { }
+            }
+            """;
+
+        var scopes = Suppressions(source);
+
+        scopes.ShouldContainKey(("CA1506", "member:Example.Run()"));
+    }
+
+    [Fact]
+    public void FindNewSuppressionsIn_FileLevelPragmaWithNoDeclaration_ReportsUnscopedSuppression()
+    {
+        const string current = "#pragma warning disable CA1506\n";
+
+        var failures = FindSuppressionsIn("Example.cs", string.Empty, current);
+
+        failures.ShouldHaveSingleItem().ShouldContain("covering <none>");
+    }
+
+    [Fact]
+    public void FindProjectGlobalAliases_ChainedAlias_ResolvesOnlyDirectSuppressMessageAlias()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "Aliases.cs",
+            """
+            global using Target = System.Diagnostics.CodeAnalysis.SuppressMessageAttribute;
+            global using Chained = Target;
+            """);
+        workspace.WriteFile("App.csproj", "<Project />");
+
+        Program.FindProjectGlobalAliases(workspace.Root, "App.csproj")
+            .ShouldBe(["Target"]);
+    }
+
+    private static string SpecialMemberSource(string declaration, bool pragma)
+    {
+        var suppression = pragma
+            ? "#pragma warning disable CA1506"
+            : "[System.Diagnostics.CodeAnalysis.SuppressMessage(\"Design\", \"CA1506:Avoid excessive class coupling\")]";
+        var restore = pragma ? "\n#pragma warning restore CA1506" : string.Empty;
+        return $"using System;\npublic class Example\n{{\n{suppression}\n{declaration}{restore}\n}}\n";
     }
 }

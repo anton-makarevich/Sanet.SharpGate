@@ -94,6 +94,13 @@ validated before analysis: missing files, malformed JSON, missing required prope
 `analyzedProjectPrefixes`, and a missing validation project when validation is required all fail
 with a clear error.
 
+## Maintainer decisions
+
+- **Single-target projects only.** SharpGate supports projects with a single `TargetFramework`.
+  Multi-target projects (`TargetFrameworks`) are rejected with a clear evaluation error. This tool
+  is for internal Sanet projects, which always target the latest .NET runtime, so per-target
+  evaluation, baseline matching, and merged findings are intentionally out of scope.
+
 ## `.editorconfig` rule derivation
 
 SharpGate reads the repository root `.editorconfig` and derives the gated rule set automatically:
@@ -136,15 +143,30 @@ for gated rules. Suppressions are keyed by rule and declaration identity (not li
 the scan handles aliases, constants, conditional compilation, attribute usage targets, scopes,
 multiline attributes, multiple attributes in one list, and partial records.
 
-Global alias discovery is currently best-effort: it scans non-generated `.cs` files under the
-project directory and does not evaluate MSBuild compile items (conditions, imported props/targets,
-explicit exclusions). Those limitations, along with the custom C# parsing, are tracked for a
-Roslyn/MSBuild-based refactor in
-[issue #2](https://github.com/anton-makarevich/Sanet.SharpGate/issues/2).
+Project compile scope, target framework, preprocessor symbols, and global `using` items/aliases come
+from real MSBuild evaluation (`dotnet msbuild -getProperty/-getItem`), including SDK-generated
+framework symbols, so conditions, property expansion, item ordering,
+`Include`/`Exclude`/`Remove`, and imported props/targets match the compiler. The current tree and
+the resolved baseline commit are both evaluated; the baseline is checked out once per run into a
+temporary directory without applying distribution-archive exclusions. Suppression detection and
+argument evaluation use Roslyn syntax/semantic analysis (`Microsoft.CodeAnalysis.CSharp`) instead
+of custom C# parsing, and `AG0001` uses the same Roslyn syntax/symbol model. Files excluded from
+compilation do not contribute global aliases in either the current or baseline scan.
+
+The CLI restores touched projects with surviving changed files before evaluation and restores each
+baseline project inside its temporary checkout, so restored props/targets are visible to every
+check; MSBuild evaluation itself does not build. Roslyn references are taken from the host runtime
+assemblies rather than a full `ResolveReferences` design-time build. This keeps the tool package
+self-contained at the cost of spawning `dotnet msbuild` for each touched project and baseline
+snapshot; results are cached for the duration of a run. `dotnet` (with the consuming repository's
+SDK) must be on `PATH`, as it already is for `dotnet format`. Baseline evaluation restores and runs
+the baseline revision's MSBuild project files under the runner's identity, so treat the selected
+base revision as trusted build input or isolate the gate from credentials and unrelated assets.
 
 `AG0001` reports record members (primary constructor parameters, properties, and fields) whose
 type is an array or a known collection type with reference-based equality. Records that declare
-explicit custom equality are skipped.
+explicit custom equality are skipped; types resolved by Roslyn that merely share a collection name
+are not reported.
 
 ## Migrating from an embedded `AnalyzerGate.cs`
 
@@ -174,13 +196,21 @@ Sanet.SharpGate is a small .NET tool split into focused pieces:
   per-repository `config.json` (prefixes, code-metrics paths, exclusions file).
 - `src/Sanet.SharpGate/EditorConfigRuleSet.cs` derives analyzer and style rule
   IDs from every C#-applicable `.editorconfig` section and always adds `AG0001`.
+- `src/Sanet.SharpGate/ProjectEvaluation.cs` evaluates MSBuild compile items
+  and preprocessor symbols for current and baseline snapshots (single target
+  framework only), with cached analysis context and baseline checkout.
+- `src/Sanet.SharpGate/RoslynProjectCompilation.cs` builds the Roslyn
+  compilation and metadata reference set for evaluated projects.
+- `src/Sanet.SharpGate/SuppressionScanner.cs` and
+  `src/Sanet.SharpGate/RecordEqualityAnalyzer.cs` implement the Roslyn-based
+  suppression and `AG0001` scans; `ConditionalCompilation.cs` tracks
+  conditional contexts and works around unknown standalone symbols.
 - `src/Sanet.SharpGate/AnalyzerGate.cs` contains the CLI entry point,
-  diff/rename/path handling, `dotnet format` orchestration, suppression and
-  exclusion checks, masking, conditional-compilation parsing, and the custom
-  `AG0001` record-equality scan.
-- `tests/Sanet.SharpGate.Tests/` covers parsing, configuration validation,
-  suppression scanning, record equality, git diff/rename behavior, and CLI
-  smoke flows.
+  diff/rename/path handling, `dotnet format` orchestration, masking, and
+  allowlist handling.
+- `tests/Sanet.SharpGate.Tests/` covers MSBuild evaluation, Roslyn parsing,
+  configuration validation, suppression scanning, record equality,
+  git diff/rename behavior, and CLI smoke flows.
 - `.opencode/agents/` and `.opencode/skills/code-review/` hold the trusted
   reviewer/remediation/test-coverage definitions used by the Sanet.Forge
   reusable workflows.
