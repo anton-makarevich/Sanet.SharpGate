@@ -256,6 +256,34 @@ public class CliSmokeTests
         result.Output.ShouldContain("EVALUATION_FAILURE_MARKER");
     }
 
+    [Fact]
+    public void Cli_DeletedFileProjectRestoreFailure_FailsWithReadableError()
+    {
+        using var workspace = new TempDirectory();
+        ProcessRunner.InitializeRepository(workspace.Root);
+        workspace.WriteFile("tools/analyzer-gate/config.json", ValidConfig);
+        workspace.WriteFile(".editorconfig", MinimalEditorConfig);
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile("src/App/Example.cs", "public class Example;\n");
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        workspace.WriteFile("src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup>");
+        File.Delete(Path.Combine(workspace.Root, "src", "App", "Example.cs"));
+
+        var result = RunTool(workspace.Root);
+
+        result.ExitCode.ShouldBe(1);
+        result.Output.ShouldContain("MSBuild restore failed for 'src/App/App.csproj'");
+    }
+
     private static (int ExitCode, string Output) RunTool(string workingDirectory, params string[] arguments)
     {
         var dll = typeof(Program).Assembly.Location;
