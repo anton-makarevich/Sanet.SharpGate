@@ -534,6 +534,22 @@ public class SuspiciousRecordEqualityTests
         findings.Select(finding => finding.Member).ShouldBe(["First", "Second"]);
     }
 
+    [Theory]
+    [InlineData("ILookup<string, int>")]
+    [InlineData("IGrouping<string, int>")]
+    public void FindsSystemLinqCollectionMembers(string type)
+    {
+        var source = $$"""
+            using System.Linq;
+
+            public record Example({{type}} Items);
+            """;
+
+        Program.FindSuspiciousRecordMembers(source)
+            .ShouldHaveSingleItem()
+            .Member.ShouldBe("Items");
+    }
+
     [Fact]
     public void IgnoresCustomTypeNamedLikeACollection()
     {

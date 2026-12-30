@@ -391,7 +391,8 @@ internal static class RecordEqualityAnalyzer
         if (type is not INamedTypeSymbol named || named.TypeKind == TypeKind.Error) return false;
         if (named.TypeKind == TypeKind.TypeParameter) return false;
         var namespaceName = named.ContainingNamespace?.ToDisplayString() ?? string.Empty;
-        return namespaceName.StartsWith("System.Collections", StringComparison.Ordinal)
+        return (namespaceName.StartsWith("System.Collections", StringComparison.Ordinal)
+                || string.Equals(namespaceName, "System.Linq", StringComparison.Ordinal))
                && SuspiciousRecordEqualityTypes.Contains(named.Name);
     }
 

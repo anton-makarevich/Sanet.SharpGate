@@ -125,7 +125,6 @@ internal static class SuppressionScanner
         foreach (var (project, files) in projects)
         {
             var currentCompilation = context.GetCurrentCompilation(project);
-            var baselineCompilation = context.GetBaselineCompilation(baseRef, project);
             var baselineRoot = context.GetBaselineRoot(baseRef);
             var gatedRules = configuration.IsStyleOnlyProject(project)
                 ? rules.StyleOnlyGatedRules
@@ -140,6 +139,7 @@ internal static class SuppressionScanner
                 var baselinePath = renamedSources.TryGetValue(file, out var originalPath)
                     ? originalPath
                     : file;
+                var baselineCompilation = context.GetBaselineCompilation(baseRef, project, baselinePath);
                 var currentScan = ScanProjectFile(
                     currentSource,
                     file,
@@ -382,7 +382,7 @@ internal static class SuppressionScanner
         var states = ConditionalCompilation.Analyze(lines, predefinedSymbols);
         var root = tree.GetRoot();
         var semanticModel = compilation.GetSemanticModel(tree);
-        var anchors = BuildDeclarationAnchors(root, tree, lines, source);
+        var anchors = BuildDeclarationAnchors(root, tree, lines);
 
         ScanPragmas(root, lines, states, source, gatedRules, anchors, result);
         ScanAttributes(
@@ -728,8 +728,7 @@ internal static class SuppressionScanner
     private static List<DeclarationAnchor> BuildDeclarationAnchors(
         SyntaxNode root,
         SyntaxTree tree,
-        IReadOnlyList<SourceLine> lines,
-        string source)
+        IReadOnlyList<SourceLine> lines)
     {
         var anchors = new List<DeclarationAnchor>();
 
@@ -742,7 +741,10 @@ internal static class SuppressionScanner
                     var start = usingDirective.UsingKeyword.Span.End;
                     var end = usingDirective.SemicolonToken.SpanStart;
                     if (end < start) continue;
-                    var key = UsingScopePrefix + Compact(source[start..end]);
+                    var key = UsingScopePrefix + Compact(string.Concat(
+                        usingDirective.DescendantTokens()
+                            .Where(token => token.SpanStart >= start && token.Span.End <= end)
+                            .Select(token => token.Text)));
                     AddAnchor(
                         anchors,
                         tree,
@@ -982,7 +984,9 @@ internal static class SuppressionScanner
         var namespaceName = GetNamespace(member);
         var typePath = GetTypePath(member);
         var prefix = JoinPath(namespaceName, typePath);
-        var signature = parameterList is null ? string.Empty : Compact(parameterList.ToString());
+        var signature = parameterList is null
+            ? string.Empty
+            : Compact(string.Concat(parameterList.DescendantTokens().Select(token => token.Text)));
         return $"member:{JoinPath(prefix, name)}{signature}";
     }
 

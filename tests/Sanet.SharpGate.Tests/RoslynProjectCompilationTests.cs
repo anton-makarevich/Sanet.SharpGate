@@ -42,7 +42,7 @@ public class RoslynProjectCompilationTests
         using var workspace = new TempDirectory();
         workspace.WriteFile("First.cs", "#if FEATURE\npublic class Enabled;\n#endif\n");
         workspace.WriteFile("Second.cs", "public class Always;\n");
-        var evaluation = new ProjectTargetEvaluation(
+        var evaluation = new ProjectEvaluation(
             "net11.0",
             ["First.cs", "Second.cs", "Missing.cs"],
             new HashSet<string>(["FEATURE"], StringComparer.Ordinal),
@@ -51,14 +51,14 @@ public class RoslynProjectCompilationTests
 
         var project = RoslynProjectCompilation.Create(workspace.Root, evaluation);
 
-        project.TargetFramework.ShouldBe("net11.0");
+        evaluation.TargetFramework.ShouldBe("net11.0");
         project.PreprocessorSymbols.ShouldBe(["FEATURE"]);
         project.Trees.Keys.ShouldBe(["First.cs", "Second.cs"]);
         project.Compilation.GetTypeByMetadataName("Enabled").ShouldNotBeNull();
         project.Compilation.GetTypeByMetadataName("Always").ShouldNotBeNull();
     }
 
-    private static ProjectTargetEvaluation Evaluation(
+    private static ProjectEvaluation Evaluation(
         bool implicitUsings = false,
         IReadOnlyList<ProjectUsing>? usings = null) =>
         new(

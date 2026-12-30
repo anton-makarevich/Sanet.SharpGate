@@ -765,10 +765,9 @@ public class MsBuildProjectEvaluationTests
         using var context = new AnalysisContext(workspace.Root);
         var evaluation = context.EvaluateBaseline("HEAD", "src/App/App.csproj");
 
-        var target = evaluation.Targets.ShouldHaveSingleItem();
-        target.TargetFramework.ShouldBeNull();
-        target.CompileItems.ShouldBeEmpty();
-        target.DefineConstants.ShouldBeEmpty();
+        evaluation.TargetFramework.ShouldBeNull();
+        evaluation.CompileItems.ShouldBeEmpty();
+        evaluation.DefineConstants.ShouldBeEmpty();
     }
 
     [Fact]
@@ -791,8 +790,7 @@ public class MsBuildProjectEvaluationTests
             """);
         workspace.WriteFile("src/App/Main.cs", "public class Main;");
 
-        var target = MsBuildProjectEvaluator.Evaluate(workspace.Root, "src/App/App.csproj")
-            .Targets.ShouldHaveSingleItem();
+        var target = MsBuildProjectEvaluator.Evaluate(workspace.Root, "src/App/App.csproj");
 
         target.CompileItems.ShouldBe(["src/App/Main.cs"]);
         target.Usings.ShouldBeEmpty();
@@ -809,7 +807,7 @@ public class MsBuildProjectEvaluationTests
 
         var evaluation = MsBuildProjectEvaluator.Evaluate(workspace.Root, "src/App/App.csproj");
 
-        evaluation.Targets.ShouldHaveSingleItem().CompileItems.ShouldBe(["src/App/Main.cs"]);
+        evaluation.CompileItems.ShouldBe(["src/App/Main.cs"]);
     }
 
     [Fact]
@@ -823,7 +821,7 @@ public class MsBuildProjectEvaluationTests
 
         var evaluation = MsBuildProjectEvaluator.Evaluate(workspace.Root, "src/App/App.csproj");
 
-        evaluation.Targets.ShouldHaveSingleItem().CompileItems.ShouldBeEmpty();
+        evaluation.CompileItems.ShouldBeEmpty();
     }
 
     [Fact]
@@ -847,6 +845,136 @@ public class MsBuildProjectEvaluationTests
             () => MsBuildProjectEvaluator.Evaluate(workspace.Root, "src/App/App.csproj"));
 
         exception.Message.ShouldContain("MSBuild evaluation failed for 'src/App/App.csproj'");
+    }
+
+    [Fact]
+    public void FindSuspiciousRecordEqualityFindings_DeletionOnlyDiffUsesCurrentProjectSettings()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+                <DefineConstants>$(DefineConstants);FEATURE</DefineConstants>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/Member.cs",
+            """
+            namespace Sample;
+
+            public partial record Example(List<int> Items);
+            """);
+        workspace.WriteFile(
+            "src/App/Equality.cs",
+            """
+            namespace Sample;
+
+            #if FEATURE
+            public partial record Example
+            {
+                public virtual bool Equals(Example? other) => other is not null;
+                public override int GetHashCode() => 0;
+            }
+            #endif
+            """);
+        workspace.WriteFile("src/App/Unrelated.cs", "public class Unrelated;\n");
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+        File.Delete(Path.Combine(workspace.Root, "src", "App", "Unrelated.cs"));
+
+        var deletedFiles = new SortedDictionary<string, List<string>>(StringComparer.Ordinal)
+        {
+            ["src/App/App.csproj"] = ["src/App/Unrelated.cs"]
+        };
+        var findings = Program.FindSuspiciousRecordEqualityFindings(
+            workspace.Root,
+            "HEAD",
+            new SortedDictionary<string, List<string>>(StringComparer.Ordinal),
+            deletedFiles);
+
+        findings.ShouldHaveSingleItem().Message.ShouldContain("'Items'");
+    }
+
+    [Fact]
+    public void FindNewSuppressions_NewProjectUsesOriginalBaselineProjectForExistingFile()
+    {
+        using var workspace = new TempDirectory();
+        workspace.WriteFile(
+            "Directory.Build.props",
+            """
+            <Project>
+              <PropertyGroup>
+                <DefineConstants>$(DefineConstants);FEATURE</DefineConstants>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/App.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/Feature/Example.cs",
+            """
+            public class Example
+            {
+            #if FEATURE
+            #pragma warning disable CA1506
+                public void Run() { }
+            #pragma warning restore CA1506
+            #endif
+            }
+            """);
+        ProcessRunner.InitializeRepository(workspace.Root);
+        ProcessRunner.CommitAll(workspace.Root, "baseline");
+
+        workspace.WriteFile(
+            "src/App/Feature/Feature.csproj",
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+        workspace.WriteFile(
+            "src/App/Feature/Example.cs",
+            """
+            // comment edit only
+            public class Example
+            {
+            #if FEATURE
+            #pragma warning disable CA1506
+                public void Run() { }
+            #pragma warning restore CA1506
+            #endif
+            }
+            """);
+
+        FindNewSuppressions(
+                workspace.Root,
+                "HEAD",
+                "src/App/Feature/Feature.csproj",
+                "src/App/Feature/Example.cs")
+            .ShouldBeEmpty();
     }
 
     [Fact]

@@ -254,6 +254,46 @@ public class SuppressionScanTests
     }
 
     [Fact]
+    public void FindNewSuppressionsIn_CommentAddedInsideUsingDirective_Passes()
+    {
+        const string baseline = """
+            #pragma warning disable IDE0005
+            using System;
+            #pragma warning restore IDE0005
+            """;
+        const string current = """
+            #pragma warning disable IDE0005
+            using /*comment*/ System;
+            #pragma warning restore IDE0005
+            """;
+
+        FindSuppressionsIn("Example.cs", baseline, current).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void FindNewSuppressionsIn_CommentAddedInsideParameterList_Passes()
+    {
+        const string baseline = """
+            public class Example
+            {
+            #pragma warning disable S3776
+                public void Run(int value) { }
+            #pragma warning restore S3776
+            }
+            """;
+        const string current = """
+            public class Example
+            {
+            #pragma warning disable S3776
+                public void Run(/*comment*/ int value) { }
+            #pragma warning restore S3776
+            }
+            """;
+
+        FindSuppressionsIn("Example.cs", baseline, current).ShouldBeEmpty();
+    }
+
+    [Fact]
     public void SuppressionScopes_PragmaOverAField_AttributesTheRuleToTheField()
     {
         const string source = """

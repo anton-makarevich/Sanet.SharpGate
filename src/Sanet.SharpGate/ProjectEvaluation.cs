@@ -27,20 +27,6 @@ internal sealed class ProjectEvaluation(
     public bool ImplicitUsings { get; } = implicitUsings;
 
     public IReadOnlyList<ProjectUsing> Usings { get; } = usings;
-
-    public ProjectEvaluation WithoutCompileItems(IEnumerable<string> excludedFiles)
-    {
-        var excluded = excludedFiles
-            .Select(Program.NormalizePath)
-            .ToHashSet(StringComparer.Ordinal);
-        if (excluded.Count == 0) return this;
-        return new ProjectEvaluation(
-            TargetFramework,
-            CompileItems.Where(file => !excluded.Contains(file)).ToList(),
-            DefineConstants,
-            ImplicitUsings,
-            Usings);
-    }
 }
 
 internal sealed record ProjectUsing(string Name, string? Alias, bool Static);
@@ -542,15 +528,112 @@ internal sealed class BaselineSnapshot : IDisposable
     private sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError);
 }
 
+internal sealed class WorkingTreeSnapshot : IDisposable
+{
+    private WorkingTreeSnapshot(string root)
+    {
+        Root = root;
+    }
+
+    public string Root { get; }
+
+    public static WorkingTreeSnapshot Create(string repoRoot)
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"sharpgate-working-{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(root);
+            var result = RunGit(
+                repoRoot,
+                ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+            if (result.ExitCode != 0)
+            {
+                var details = (result.StandardError + result.StandardOutput).Trim();
+                throw new ProjectEvaluationException(
+                    $"could not snapshot the working tree: {details}");
+            }
+
+            foreach (var file in result.StandardOutput.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var sourcePath = Path.Combine(
+                    repoRoot,
+                    file.Replace('/', Path.DirectorySeparatorChar));
+                if (!File.Exists(sourcePath)) continue;
+                var targetPath = Path.Combine(
+                    root,
+                    file.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(targetPath) ?? root);
+                File.Copy(sourcePath, targetPath, overwrite: true);
+            }
+
+            return new WorkingTreeSnapshot(root);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            TryDelete(root);
+            throw new ProjectEvaluationException(
+                $"could not snapshot the working tree: {exception.Message}");
+        }
+        catch
+        {
+            TryDelete(root);
+            throw;
+        }
+    }
+
+    public void Dispose() => TryDelete(Root);
+
+    private static ProcessResult RunGit(string repoRoot, IReadOnlyList<string> arguments)
+    {
+        var startInfo = new ProcessStartInfo("git")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            WorkingDirectory = repoRoot
+        };
+        foreach (var argument in arguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        using var process = new Process { StartInfo = startInfo };
+        process.Start();
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        process.WaitForExit();
+        return new ProcessResult(
+            process.ExitCode,
+            stdoutTask.GetAwaiter().GetResult(),
+            stderrTask.GetAwaiter().GetResult());
+    }
+
+    private static void TryDelete(string directory)
+    {
+        try
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"WARNING: could not remove working tree snapshot {directory}: {exception.Message}");
+        }
+    }
+
+    private sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError);
+}
+
 internal sealed class AnalysisContext : IDisposable
 {
     private readonly Dictionary<string, ProjectEvaluation> _currentEvaluations = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ProjectEvaluation> _isolatedCurrentEvaluations = new(StringComparer.Ordinal);
     private readonly Dictionary<(string BaseRef, string Project), ProjectEvaluation> _baselineEvaluations = new();
     private readonly Dictionary<string, BaselineSnapshot> _snapshots = new(StringComparer.Ordinal);
     private readonly Dictionary<string, RoslynProjectCompilation> _currentCompilations = new(StringComparer.Ordinal);
     private readonly Dictionary<(string BaseRef, string Project), RoslynProjectCompilation> _baselineCompilations = new();
     private readonly Dictionary<string, Dictionary<string, string>> _renamedProjects = new(StringComparer.Ordinal);
     private readonly HashSet<(string BaseRef, string Project)> _restoredBaselineProjects = [];
+    private WorkingTreeSnapshot? _workingTreeSnapshot;
 
     public AnalysisContext(string repoRoot)
     {
@@ -571,13 +654,53 @@ internal sealed class AnalysisContext : IDisposable
         return evaluation;
     }
 
-    public ProjectEvaluation EvaluateBaseline(string baseRef, string project)
+    public ProjectEvaluation EvaluateCurrentInIsolatedCopy(string project)
     {
-        var key = (baseRef, Program.NormalizePath(project));
+        var key = Program.NormalizePath(project);
+        if (!_isolatedCurrentEvaluations.TryGetValue(key, out var evaluation))
+        {
+            _workingTreeSnapshot ??= WorkingTreeSnapshot.Create(RepoRoot);
+            var projectPath = Path.Combine(
+                _workingTreeSnapshot.Root,
+                key.Replace('/', Path.DirectorySeparatorChar));
+            if (File.Exists(projectPath))
+            {
+                MsBuildProjectEvaluator.Restore(_workingTreeSnapshot.Root, key);
+            }
+
+            evaluation = MsBuildProjectEvaluator.Evaluate(_workingTreeSnapshot.Root, key);
+            _isolatedCurrentEvaluations[key] = evaluation;
+        }
+
+        return evaluation;
+    }
+
+    public ProjectEvaluation EvaluateBaseline(string baseRef, string project) =>
+        EvaluateBaseline(baseRef, project, baselineFiles: null);
+
+    public ProjectEvaluation EvaluateBaseline(
+        string baseRef,
+        string project,
+        IReadOnlyCollection<string>? baselineFiles)
+    {
+        var normalizedProject = Program.NormalizePath(project);
+        var snapshot = GetSnapshot(baseRef);
+        var baselineProject = ResolveBaselineProject(baseRef, snapshot, normalizedProject);
+        if (baselineProject is null && baselineFiles is { Count: > 0 })
+        {
+            foreach (var baselineFile in baselineFiles)
+            {
+                baselineProject = ResolveBaselineProjectForFile(
+                    baseRef,
+                    snapshot,
+                    Program.NormalizePath(baselineFile));
+                if (baselineProject is not null) break;
+            }
+        }
+
+        var key = (baseRef, baselineProject ?? normalizedProject);
         if (!_baselineEvaluations.TryGetValue(key, out var evaluation))
         {
-            var snapshot = GetSnapshot(baseRef);
-            var baselineProject = ResolveBaselineProject(baseRef, snapshot, key.Item2);
             if (baselineProject is null)
             {
                 evaluation = ProjectEvaluation.Empty;
@@ -612,14 +735,32 @@ internal sealed class AnalysisContext : IDisposable
         return compilation;
     }
 
-    public RoslynProjectCompilation GetBaselineCompilation(string baseRef, string project)
+    public RoslynProjectCompilation GetBaselineCompilation(string baseRef, string project) =>
+        GetBaselineCompilation(baseRef, project, baselineFile: null);
+
+    public RoslynProjectCompilation GetBaselineCompilation(
+        string baseRef,
+        string project,
+        string? baselineFile)
     {
-        var key = (baseRef, Program.NormalizePath(project));
+        var normalizedProject = Program.NormalizePath(project);
+        var snapshot = GetSnapshot(baseRef);
+        var baselineProject = ResolveBaselineProject(baseRef, snapshot, normalizedProject);
+        if (baselineProject is null && baselineFile is not null)
+        {
+            baselineProject = ResolveBaselineProjectForFile(
+                baseRef,
+                snapshot,
+                Program.NormalizePath(baselineFile));
+        }
+
+        var keyProject = baselineProject ?? normalizedProject;
+        var key = (baseRef, keyProject);
         if (!_baselineCompilations.TryGetValue(key, out var compilation))
         {
             compilation = RoslynProjectCompilation.Create(
                 GetBaselineRoot(baseRef),
-                EvaluateBaseline(baseRef, key.Item2));
+                EvaluateBaseline(baseRef, keyProject));
             _baselineCompilations[key] = compilation;
         }
 
@@ -634,6 +775,8 @@ internal sealed class AnalysisContext : IDisposable
         }
 
         _snapshots.Clear();
+        _workingTreeSnapshot?.Dispose();
+        _workingTreeSnapshot = null;
     }
 
     private BaselineSnapshot GetSnapshot(string baseRef)
@@ -668,5 +811,41 @@ internal sealed class AnalysisContext : IDisposable
         return File.Exists(Path.Combine(snapshot.Root, project.Replace('/', Path.DirectorySeparatorChar)))
             ? project
             : null;
+    }
+
+    private string? ResolveBaselineProjectForFile(
+        string baseRef,
+        BaselineSnapshot snapshot,
+        string baselineFile)
+    {
+        var snapshotPath = Path.Combine(
+            snapshot.Root,
+            baselineFile.Replace('/', Path.DirectorySeparatorChar));
+        if (!File.Exists(snapshotPath)) return null;
+
+        var directory = Path.GetDirectoryName(baselineFile);
+        while (true)
+        {
+            var fullDirectory = string.IsNullOrEmpty(directory)
+                ? snapshot.Root
+                : Path.Combine(snapshot.Root, directory.Replace('/', Path.DirectorySeparatorChar));
+            if (Directory.Exists(fullDirectory))
+            {
+                var candidates = Directory.GetFiles(fullDirectory, "*.csproj")
+                    .Select(candidate => Program.NormalizePath(Path.GetRelativePath(snapshot.Root, candidate)))
+                    .Order(StringComparer.Ordinal);
+                foreach (var candidate in candidates)
+                {
+                    var evaluation = EvaluateBaseline(baseRef, candidate);
+                    if (evaluation.CompileItems.Contains(baselineFile, StringComparer.Ordinal))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+
+            if (string.IsNullOrEmpty(directory)) return null;
+            directory = Path.GetDirectoryName(directory);
+        }
     }
 }

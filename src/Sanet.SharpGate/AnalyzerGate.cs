@@ -650,17 +650,14 @@ internal static class Program
         var results = new List<Finding>();
         foreach (var project in touchedProjects)
         {
-            var baselineEvaluation = context.EvaluateBaseline(baseRef, project);
-            var baselineRoot = context.GetBaselineRoot(baseRef);
             IReadOnlyList<string> changedProjectFiles = projects.TryGetValue(project, out var projectFiles)
                 ? projectFiles.Select(NormalizePath).ToList()
                 : [];
+            var baselineEvaluation = context.EvaluateBaseline(baseRef, project, changedProjectFiles);
+            var baselineRoot = context.GetBaselineRoot(baseRef);
             var currentEvaluation = projects.ContainsKey(project)
                 ? context.EvaluateCurrent(project)
-                : baselineEvaluation.WithoutCompileItems(
-                    deletedFiles.TryGetValue(project, out var deletedProjectFiles)
-                        ? deletedProjectFiles
-                        : []);
+                : context.EvaluateCurrentInIsolatedCopy(project);
 
             var headFiles = new List<string>();
             var headSources = new List<string?>();
